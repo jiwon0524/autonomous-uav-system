@@ -1000,8 +1000,10 @@ fn receive<R: Read>(
             s.error = Some(
                 if last.is_some() {
                     "HEARTBEAT 수신 중단"
+                } else if s.diagnostics.bytes == 0 {
+                    "입력 데이터 수신 시간 초과 (0 bytes)"
                 } else {
-                    "PX4 HEARTBEAT 수신 시간 초과"
+                    "입력 데이터 수신됨 · 유효 HEARTBEAT 시간 초과"
                 }
                 .into(),
             );
@@ -1086,6 +1088,52 @@ pub fn acknowledge_alert(manager: tauri::State<'_, Manager>, id: u64) -> bool {
 
 #[cfg(all(test, target_os = "linux"))]
 mod tests {
+    #[test]
+    fn receive_timeout_distinguishes_no_bytes_from_no_heartbeat() {
+        use super::*;
+        struct TestReader {
+            remaining: bool,
+        }
+        impl Read for TestReader {
+            fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+                if self.remaining && !out.is_empty() {
+                    self.remaining = false;
+                    out[0] = 0;
+                    Ok(1)
+                } else {
+                    Err(io::ErrorKind::WouldBlock.into())
+                }
+            }
+        }
+        for has_byte in [false, true] {
+            let shared = state();
+            receive(
+                TestReader {
+                    remaining: has_byte,
+                },
+                shared.clone(),
+                Arc::new(AtomicBool::new(false)),
+                Duration::from_millis(1),
+                Duration::from_millis(1),
+            );
+            let snap = shared.lock().unwrap();
+            assert_eq!(
+                snap.diagnostics.error_stage.as_deref(),
+                Some(if has_byte {
+                    "HEARTBEAT_TIMEOUT"
+                } else {
+                    "RECEIVE_TIMEOUT"
+                })
+            );
+            assert_eq!(snap.diagnostics.bytes, u64::from(has_byte));
+            assert_eq!(snap.diagnostics.first_byte_ms.is_some(), has_byte);
+            assert!(snap.error.as_deref().unwrap().contains(if has_byte {
+                "유효 HEARTBEAT"
+            } else {
+                "0 bytes"
+            }));
+        }
+    }
     use super::*;
     use std::{ffi::CStr, fs::File, io::Write, os::fd::FromRawFd};
     #[cfg(all(feature = "simulation", debug_assertions))]

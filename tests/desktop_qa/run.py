@@ -26,6 +26,14 @@ PARSER.add_argument('--version-only', help='verify the displayed application ver
 PARSER.add_argument('--preflight-only', action='store_true', help='verify read-only preflight screen')
 PARSER.add_argument('--virtual-only', action='store_true', help='verify virtual control integration')
 PARSER.add_argument('--phase7-command-only', action='store_true', help='verify development-only backend commands')
+PARSER.add_argument('--phase72-flight-only', action='store_true', help='verify simulated aircraft manual control')
+PARSER.add_argument('--phase72-failsafe-only', choices=['battery','focus','watchdog'], help='verify active simulated flight neutralization')
+PARSER.add_argument('--phase7-command-timeout-only', action='store_true', help='verify simulated command timeout')
+PARSER.add_argument('--phase7-command-gates-only', action='store_true', help='verify backend command gates')
+PARSER.add_argument('--phase7-command-race-only', action='store_true', help='verify completion and revoke race')
+PARSER.add_argument('--phase7-command-watchdog-only', action='store_true', help='verify pending command watchdog cancellation')
+PARSER.add_argument('--phase7-command-journal-failure-only', action='store_true', help='verify command cancellation on journal failure')
+PARSER.add_argument('--phase7-command-fault-only', choices=['connection_loss','battery_low','gps_loss','attitude_loss','sensor_stale','focus_loss','applied_loss'], help='verify pending command cancellation on simulated fault')
 PARSER.add_argument('--journal-endurance-only', action='store_true', help='check repeated virtual event sessions and ordering')
 PARSER.add_argument('--journal-endurance-batches', type=int, default=3, help='number of 30-session endurance batches')
 PARSER.add_argument('--replay-only', action='store_true', help='verify recording and replay interlock')
@@ -54,6 +62,9 @@ with socket.socket() as probe:
 # Refuse any persistent or user-owned data directory as a test profile.
 profile=pathlib.Path(tempfile.mkdtemp(prefix='firescene-qa-',dir='/tmp'))
 env=os.environ.copy()
+if args.phase7_command_gates_only or args.phase7_command_timeout_only or (args.phase7_command_fault_only and args.phase7_command_fault_only != 'applied_loss') or args.phase7_command_journal_failure_only or args.phase7_command_watchdog_only: env['FIRESCENE_QA_COMMAND_HOLD']='1'
+if args.phase7_command_fault_only == 'applied_loss': env['FIRESCENE_QA_HOLD_AFTER_APPLY']='1'
+if args.phase7_command_fault_only: env['FIRESCENE_QA_RECOVERY']='1'
 if args.other_tauri_window_only:
  if not args.dev: raise ValueError('other window fixture requires dev simulation')
  env['FIRESCENE_QA_UNTRUSTED_WINDOW']='1'
@@ -815,6 +826,212 @@ try:
    shutil.copyfile(journals[0],out/'virtual-events.jsonl')
    return f'{len(sessions)} sessions, {len(events)} events, {elapsed:.1f}s; expected per-session order and count, no unexpected or missing records'
   check('virtual journal endurance',endurance)
+  sys.exit(any(x['status']=='FAIL' for x in results))
+ if args.phase72_failsafe_only:
+  wait_for("return !!document.querySelector('.first-run[role=dialog]')")
+  click_text('English');click_text('Skip setup');wait_for("return !document.querySelector('.first-run[role=dialog]')")
+  def flight_failsafe():
+   menu('비행 제어',1);wait_for("return !!document.querySelector('[aria-label=\"개발용 가상 제어\"]')",15)
+   click_text('가상 제어 시작');wait_for("return document.querySelector('[aria-label=\"개발용 가상 제어\"]')?.innerText.includes('SIMULATION CONTROL')")
+   for kind in ('ARM','TAKEOFF'):
+    wait_for("return [...document.querySelectorAll('[aria-label=\"시뮬레이션 명령 상태\"] button')].some(x=>x.textContent==="+repr(kind)+" && !x.disabled)")
+    js("const p=document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]');[...p.querySelectorAll('button')].find(x=>x.textContent===arguments[0]).click()",kind)
+    wait_for("return document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]')?.innerText.includes("+repr('명령: '+kind+' · 상태: COMPLETED')+")",10)
+   time.sleep(.3);js("window.dispatchEvent(new KeyboardEvent('keydown',{key:'w',code:'KeyW'}))");time.sleep(.3)
+   getstate=lambda: command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_status').then(done)",'args':[]})
+   state=getstate();ticket=state['ticket'];assert ticket and state['aircraft']['velocity']['forward']>0,state
+   other=None
+   if args.phase72_failsafe_only=='battery':
+    command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_fault',{ticket:arguments[0],fault:'battery_low'}).then(done).catch(e=>done({error:String(e)}))",'args':[ticket]})
+   elif args.phase72_failsafe_only=='focus':
+    assert args.xdotool;other=subprocess.Popen(['/usr/bin/xmessage','-name','firescene-qa-focus','focus fixture'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL);time.sleep(.3)
+    wins=subprocess.check_output([args.xdotool,'search','--name','firescene-qa-focus'],env=env,text=True).splitlines();subprocess.run([args.xdotool,'windowfocus','--sync',wins[0]],env=env,check=True,timeout=5);wait_for("return !document.hasFocus()",5)
+   else:
+    command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];setTimeout(()=>{const end=Date.now()+1500;while(Date.now()<end){};done(true)},0)",'args':[]})
+   time.sleep(.3);state=getstate();assert state['ticket'] is None and all(v==0 for v in state['aircraft']['velocity'].values()),state
+   rejected=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_input',{ticket:arguments[0],sequence:99999,axes:{forward:1,right:0,up:0,yaw:0}}).then(()=>done(false)).catch(()=>done(true))",'args':[ticket]});assert rejected
+   if other is not None: other.terminate();other.wait(timeout=5)
+   return 'active simulated flight neutralized and stale input rejected: '+args.phase72_failsafe_only
+  check('phase72 flight failsafe',flight_failsafe)
+  sys.exit(any(x['status']=='FAIL' for x in results))
+ if args.phase72_flight_only:
+  wait_for("return !!document.querySelector('.first-run[role=dialog]')")
+  click_text('English');click_text('Skip setup');wait_for("return !document.querySelector('.first-run[role=dialog]')")
+  def virtual_flight():
+   menu('비행 제어',1);wait_for("return !!document.querySelector('[aria-label=\"개발용 가상 제어\"]')",15)
+   click_text('가상 제어 시작');wait_for("return document.querySelector('[aria-label=\"개발용 가상 제어\"]')?.innerText.includes('SIMULATION CONTROL')")
+   def act(kind,expected='COMPLETED'):
+    wait_for("return [...document.querySelectorAll('[aria-label=\"시뮬레이션 명령 상태\"] button')].some(x=>x.textContent==="+repr(kind)+" && !x.disabled)")
+    js("const p=document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]');[...p.querySelectorAll('button')].find(x=>x.textContent===arguments[0]).click()",kind)
+    wait_for("return document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]')?.innerText.includes("+repr('명령: '+kind+' · 상태: '+expected)+")",10)
+   def status(): return command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_status').then(done)",'args':[]})
+   def key(kind,code): js("window.dispatchEvent(new KeyboardEvent(arguments[0],{key:arguments[1],code:arguments[1]}))",kind,code)
+   act('TAKEOFF','REJECTED');act('ARM');act('TAKEOFF');s=status();assert s['aircraft']['airborne'] and s['aircraft']['altitude']==1,s
+   time.sleep(.3);key('keydown','KeyW');key('keydown','KeyD');key('keydown','ArrowUp');key('keydown','ArrowRight');time.sleep(.5);s=status();a=s['aircraft'];assert a['north']>0 and a['east']>0 and a['altitude']>1 and a['yaw_deg']>0,a
+   text=js("return document.querySelector('[aria-label=\"개발용 가상 제어\"]')?.innerText");assert '가상 기체: 비행 중' in text,text
+   key('keyup','KeyW');key('keyup','KeyD');key('keyup','ArrowUp');key('keyup','ArrowRight');time.sleep(.3);s=status();assert all(v==0 for v in s['aircraft']['velocity'].values()),s
+   key('keydown','KeyW');key('keydown','KeyS');time.sleep(.3);s=status();assert s['aircraft']['velocity']['forward']==0,s
+   key('keyup','KeyW');key('keyup','KeyS');time.sleep(.2)
+   key('keydown','ArrowDown');key('keydown','ArrowLeft');time.sleep(.3);s2=status();assert s2['aircraft']['altitude']<a['altitude'] and s2['aircraft']['velocity']['yaw']<0,s2
+   key('keyup','ArrowDown');key('keyup','ArrowLeft');time.sleep(.3);act('HOLD');s=status();assert all(v==0 for v in s['aircraft']['velocity'].values()),s
+   act('DISARM','REJECTED');act('LAND');s=status();assert not s['aircraft']['airborne'] and s['aircraft']['altitude']==0,s
+   act('DISARM');act('RETURN','REJECTED');screenshot('phase72-manual-flight');click_text('가상 제어 종료')
+   return 'simulated arm, takeoff, axes, release, opposite, hold, land, disarm and unsupported return'
+  check('phase72 simulated manual flight GUI',virtual_flight)
+  sys.exit(any(x['status']=='FAIL' for x in results))
+ if args.phase7_command_race_only:
+  wait_for("return !!document.querySelector('.first-run[role=dialog]')")
+  click_text('English');click_text('Skip setup');wait_for("return !document.querySelector('.first-run[role=dialog]')")
+  def command_race():
+   result=command('POST','/execute/async',{'script':"""const done=arguments[arguments.length-1],i=window.__TAURI_INTERNALS__.invoke,sleep=ms=>new Promise(r=>setTimeout(r,ms));
+   (async()=>{let sessions=[],axes={forward:0,right:0,up:0,yaw:0};for(let n=0;n<10;n++){
+    let v;for(let k=0;k<60;k++){try{v=await i('virtual_start');break}catch(e){await sleep(30)}}if(!v)throw Error('start '+n);
+    await i('virtual_input',{ticket:v.ticket,sequence:1,axes,command:{id:1,kind:'ARM',mode:null}});
+    for(let seq=2;seq<=5;seq++) await i('virtual_input',{ticket:v.ticket,sequence:seq,axes});
+    let state=await i('virtual_status');if(!state.command.model_applied || state.command.status!=='ACKNOWLEDGED')throw Error('not at boundary');
+    const race=await Promise.allSettled([i('virtual_input',{ticket:v.ticket,sequence:6,axes}),i('virtual_stop',{ticket:v.ticket})]);
+    if(race[1].status!=='fulfilled')throw Error('stop failed');
+    if(!await i('virtual_input',{ticket:v.ticket,sequence:7,axes}).then(()=>false).catch(()=>true))throw Error('stale accepted');sessions.push(v.ticket);
+   }return {ok:true,sessions}})().then(done).catch(e=>done({ok:false,error:String(e)}))""",'args':[]})
+   assert result.get('ok'),result;time.sleep(.5)
+   journals=list(profile.rglob('virtual-control-events.jsonl'));assert len(journals)==1
+   events=[json.loads(line) for line in journals[0].read_text().splitlines()]
+   for ticket in result['sessions']:
+    rows=[e for e in events if e['session']==ticket];states=[e['command']['status'] for e in rows if e['code']=='command_state'];assert states[:4]==['REQUESTED','VALIDATING','PENDING','ACKNOWLEDGED'],states
+    assert states[4:] in (['COMPLETED'],['CANCELLED']),states
+    terminal=next(j for j,e in enumerate(rows) if e['code']=='command_state' and e['command']['status'] in ('COMPLETED','CANCELLED'));released=next(j for j,e in enumerate(rows) if e['code']=='authority_released');assert terminal<released,rows
+   shutil.copyfile(journals[0],out/'command-race-events.jsonl');return '10 completion/revoke races: terminal state precedes release; stale session rejected'
+  check('phase7 command completion revoke race',command_race)
+  sys.exit(any(x['status']=='FAIL' for x in results))
+ if args.phase7_command_gates_only:
+  wait_for("return !!document.querySelector('.first-run[role=dialog]')")
+  click_text('English');click_text('Skip setup');wait_for("return !document.querySelector('.first-run[role=dialog]')")
+  def command_gates():
+   result=command('POST','/execute/async',{'script':"""const done=arguments[arguments.length-1],i=window.__TAURI_INTERNALS__.invoke,sleep=ms=>new Promise(r=>setTimeout(r,ms));
+   (async()=>{const axes={forward:0,right:0,up:0,yaw:0},deny=p=>p.then(()=>false).catch(()=>true);
+    const replay=await i('virtual_replay_start');if(!await deny(i('virtual_start')))throw Error('start during replay');await i('virtual_replay_stop',{ticket:replay});
+    await i('connect_forwarded',{port:14551,route:'qgc'});if(!await deny(i('virtual_start')))throw Error('start during forwarded link');await i('disconnect_serial');
+    let v;for(let n=0;n<50;n++){try{v=await i('virtual_start');break}catch(e){await sleep(30)}}if(!v)throw Error('start');
+    await i('virtual_input',{ticket:v.ticket,sequence:1,axes,command:{id:1,kind:'ARM',mode:null}});
+    if(!await deny(i('virtual_input',{ticket:v.ticket,sequence:2,axes,command:{id:1,kind:'ARM',mode:null}})))throw Error('duplicate id');
+    if(!await deny(i('virtual_input',{ticket:v.ticket,sequence:3,axes,command:{id:2,kind:'ARM',mode:null}})))throw Error('overlap');
+    if(!await deny(i('virtual_input',{ticket:v.ticket+1,sequence:4,axes,command:{id:3,kind:'ARM',mode:null}})))throw Error('wrong ticket');
+    await i('virtual_stop',{ticket:v.ticket});let next;for(let n=0;n<50;n++){try{next=await i('virtual_start');break}catch(e){await sleep(30)}}if(!next||next.ticket===v.ticket)throw Error('new session');
+    if(!await deny(i('virtual_input',{ticket:v.ticket,sequence:9,axes,command:{id:9,kind:'ARM',mode:null}})))throw Error('old session command');
+    let state=await i('virtual_status');if(state.ticket!==next.ticket||state.command!==null)throw Error('new session affected');await i('virtual_stop',{ticket:next.ticket});return {ok:true};
+   })().then(done).catch(e=>done({ok:false,error:String(e)}))""",'args':[]})
+   assert result.get('ok'),result
+   journals=list(profile.rglob('virtual-control-events.jsonl'));assert len(journals)==1;shutil.copyfile(journals[0],out/'command-gates-events.jsonl')
+   return 'replay, synthetic forwarded link, duplicate, overlap, stale ticket and new session protection'
+  check('phase7 backend command gates',command_gates)
+  sys.exit(any(x['status']=='FAIL' for x in results))
+ if args.phase7_command_watchdog_only:
+  wait_for("return !!document.querySelector('.first-run[role=dialog]')")
+  click_text('English');click_text('Skip setup');wait_for("return !document.querySelector('.first-run[role=dialog]')")
+  def command_watchdog():
+   menu('비행 제어',1);wait_for("return !!document.querySelector('[aria-label=\"개발용 가상 제어\"]')",15)
+   click_text('가상 제어 시작');wait_for("return document.querySelector('[aria-label=\"개발용 가상 제어\"]')?.innerText.includes('SIMULATION CONTROL')")
+   wait_for("return !!document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"] button:not(:disabled)')")
+   js("const p=document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]');[...p.querySelectorAll('button')].find(x=>x.textContent==='ARM').click()")
+   wait_for("return document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]')?.innerText.includes('REQUESTED')")
+   status=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_status').then(done)",'args':[]});ticket=status['ticket'];assert ticket
+   journals=list(profile.rglob('virtual-control-events.jsonl'));assert len(journals)==1
+   began=time.monotonic();command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];setTimeout(()=>{const until=Date.now()+1500;while(Date.now()<until){};done(true)},0)",'args':[]})
+   events=[json.loads(line) for line in journals[0].read_text().splitlines()]; states=[e['command']['status'] for e in events if e['code']=='command_state' and e['session']==ticket]
+   assert states==['REQUESTED','CANCELLED'],states
+   assert any(e['code']=='input_timeout' and e['session']==ticket for e in events)
+   assert any(e['code']=='authority_released' and e['session']==ticket for e in events)
+   denied=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_input',{ticket:arguments[0],sequence:9999,axes:{forward:0,right:0,up:0,yaw:0}}).then(()=>done(false)).catch(()=>done(true))",'args':[ticket]});assert denied
+   shutil.copyfile(journals[0],out/'command-watchdog-events.jsonl')
+   return 'pending command cancelled by input lease watchdog; old ticket rejected'
+  check('phase7 command watchdog',command_watchdog)
+  sys.exit(any(x['status']=='FAIL' for x in results))
+ if args.phase7_command_journal_failure_only:
+  wait_for("return !!document.querySelector('.first-run[role=dialog]')")
+  click_text('English');click_text('Skip setup');wait_for("return !document.querySelector('.first-run[role=dialog]')")
+  def command_journal_failure():
+   menu('비행 제어',1);wait_for("return !!document.querySelector('[aria-label=\"개발용 가상 제어\"]')",15)
+   click_text('가상 제어 시작');wait_for("return document.querySelector('[aria-label=\"개발용 가상 제어\"]')?.innerText.includes('SIMULATION CONTROL')")
+   wait_for("return !!document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"] button:not(:disabled)')")
+   js("const p=document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]');[...p.querySelectorAll('button')].find(x=>x.textContent==='ARM').click()")
+   wait_for("return document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]')?.innerText.includes('REQUESTED')")
+   status=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_status').then(done)",'args':[]});ticket=status['ticket'];assert ticket
+   journals=list(profile.rglob('virtual-control-events.jsonl'));assert len(journals)==1
+   path=journals[0];path.rename(path.with_suffix('.saved'));path.symlink_to('/dev/full')
+   command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_lock',{ticket:arguments[0]}).then(()=>done(true)).catch(()=>done(false))",'args':[ticket]})
+   time.sleep(.8)
+   state=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_status').then(done)",'args':[]})
+   assert state['ticket'] is None and state['command']['status']=='CANCELLED',state
+   denied=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1],i=window.__TAURI_INTERNALS__.invoke;Promise.all([i('virtual_input',{ticket:arguments[0],sequence:9999,axes:{forward:0,right:0,up:0,yaw:0}}).then(()=>false).catch(()=>true),i('virtual_start').then(()=>false).catch(()=>true)]).then(done)",'args':[ticket]});assert denied==[True,True],denied
+   return 'pending command cancelled on write failure; stale input and new start denied'
+  check('phase7 command journal failure',command_journal_failure)
+  sys.exit(any(x['status']=='FAIL' for x in results))
+ if args.phase7_command_fault_only:
+  wait_for("return !!document.querySelector('.first-run[role=dialog]')")
+  click_text('English');click_text('Skip setup');wait_for("return !document.querySelector('.first-run[role=dialog]')")
+  def command_fault():
+   menu('비행 제어',1);wait_for("return !!document.querySelector('[aria-label=\"개발용 가상 제어\"]')",15)
+   click_text('가상 제어 시작');wait_for("return document.querySelector('[aria-label=\"개발용 가상 제어\"]')?.innerText.includes('SIMULATION CONTROL')")
+   wait_for("return !!document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"] button:not(:disabled)')")
+   js("const p=document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]');[...p.querySelectorAll('button')].find(x=>x.textContent==='ARM').click()")
+   expected_start = 'ACKNOWLEDGED' if args.phase7_command_fault_only=='applied_loss' else 'REQUESTED'
+   wait_for("return document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]')?.innerText.includes("+repr(expected_start)+")")
+   status=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_status').then(done)",'args':[]});ticket=status['ticket'];assert ticket
+   if args.phase7_command_fault_only=='applied_loss':
+    deadline=time.monotonic()+3
+    while time.monotonic()<deadline:
+     status=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_status').then(done)",'args':[]})
+     if status.get('command',{}).get('model_applied'):break
+     time.sleep(.05)
+    assert status.get('command',{}).get('model_applied') and status['command']['status']=='ACKNOWLEDGED',status
+   denied=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1],i=window.__TAURI_INTERNALS__.invoke;Promise.all([i('virtual_replay_start').then(()=>false).catch(()=>true),i('connect_forwarded',{port:14551,route:'qgc'}).then(()=>false).catch(()=>true)]).then(done)",'args':[]});assert denied==[True,True],denied
+   other=None
+   if args.phase7_command_fault_only=='focus_loss':
+    assert args.xdotool
+    other=subprocess.Popen(['/usr/bin/xmessage','-name','firescene-qa-focus','focus fixture'],env=env,stdout=subprocess.DEVNULL,stderr=subprocess.DEVNULL)
+    time.sleep(.3);wins=subprocess.check_output([args.xdotool,'search','--name','firescene-qa-focus'],env=env,text=True).splitlines();assert wins
+    subprocess.run([args.xdotool,'windowfocus','--sync',wins[0]],env=env,check=True,timeout=5)
+    wait_for("return !document.hasFocus()",5)
+   else:
+    command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_fault',{ticket:arguments[0],fault:arguments[1]}).then(()=>done(true)).catch(e=>done(String(e)))",'args':[ticket,'battery_low' if args.phase7_command_fault_only=='applied_loss' else args.phase7_command_fault_only]})
+   journals=list(profile.rglob('virtual-control-events.jsonl'));assert len(journals)==1
+   deadline=time.monotonic()+4;events=[]
+   while time.monotonic()<deadline:
+    events=[json.loads(line) for line in journals[0].read_text().splitlines()]
+    if any(e['code']=='authority_released' and e['session']==ticket for e in events):break
+    time.sleep(.05)
+   states=[e['command']['status'] for e in events if e['code']=='command_state' and e['session']==ticket]
+   expected=['REQUESTED','VALIDATING','PENDING','ACKNOWLEDGED','CANCELLED'] if args.phase7_command_fault_only=='applied_loss' else ['REQUESTED','CANCELLED']
+   assert states==expected,states
+   if args.phase7_command_fault_only=='applied_loss': assert any(e['code']=='command_state' and e['command']['status']=='CANCELLED' and e['command']['model_applied'] for e in events)
+   assert any(e['code']=='authority_released' and e['session']==ticket for e in events)
+   if args.phase7_command_fault_only!='focus_loss':
+    recovered=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_fault',{ticket:arguments[0],fault:'qa_recover'}).then(done).catch(e=>done({error:String(e)}))",'args':[ticket]});assert recovered.get('ticket') is None and recovered.get('safety')=='NORMAL',recovered
+   denied=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_input',{ticket:arguments[0],sequence:9999,axes:{forward:0,right:0,up:0,yaw:0},command:{id:2,kind:'ARM',mode:null}}).then(()=>done(false)).catch(()=>done(true))",'args':[ticket]});assert denied
+   idle=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_status').then(done)",'args':[]});assert idle['ticket'] is None and idle['command']['status']=='CANCELLED',idle
+   shutil.copyfile(journals[0],out/'command-fault-events.jsonl')
+   if other is not None: other.terminate();other.wait(timeout=5)
+   return 'pending ARM cancelled; old ticket rejected after '+args.phase7_command_fault_only
+  check('phase7 pending command fault',command_fault)
+  sys.exit(any(x['status']=='FAIL' for x in results))
+ if args.phase7_command_timeout_only:
+  wait_for("return !!document.querySelector('.first-run[role=dialog]')")
+  click_text('English');click_text('Skip setup');wait_for("return !document.querySelector('.first-run[role=dialog]')")
+  def command_timeout():
+   menu('비행 제어',1);wait_for("return !!document.querySelector('[aria-label=\"개발용 가상 제어\"]')",15)
+   click_text('가상 제어 시작');wait_for("return document.querySelector('[aria-label=\"개발용 가상 제어\"]')?.innerText.includes('SIMULATION CONTROL')")
+   wait_for("return !!document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"] button:not(:disabled)')")
+   js("const p=document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]');[...p.querySelectorAll('button')].find(x=>x.textContent==='ARM').click()")
+   wait_for("return document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]')?.innerText.includes('REQUESTED')")
+   wait_for("return document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]')?.innerText.includes('TIMEOUT')",8)
+   assert '가상 ARM: DISARMED' in js("return document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]')?.innerText")
+   click_text('가상 제어 종료');time.sleep(.4)
+   journals=list(profile.rglob('virtual-control-events.jsonl'));assert len(journals)==1
+   events=[json.loads(line) for line in journals[0].read_text().splitlines()];states=[e['command']['status'] for e in events if e['code']=='command_state']
+   assert states==['REQUESTED','TIMEOUT'],states
+   shutil.copyfile(journals[0],out/'command-timeout-events.jsonl')
+   return 'held adapter timed out without virtual arming'
+  check('phase7 backend command timeout',command_timeout)
   sys.exit(any(x['status']=='FAIL' for x in results))
  if args.phase7_command_only:
   wait_for("return !!document.querySelector('.first-run[role=dialog]')")

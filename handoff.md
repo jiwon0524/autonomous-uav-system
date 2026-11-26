@@ -1,3 +1,7 @@
+# Phase 7-1 안전 검증 및 Phase 7-2 가상 비행 체크포인트
+
+개발 Tauri 명령 안전 13개, 가상 비행 GUI와 이동 중 배터리·X11 포커스·watchdog 중립 PASS. 실제 기체 송신은 잠금이며 모델은 비행 물리가 아니다. Windows RX 0의 원인은 미확정이고 진단만 개선했다. PX4 1.16 SITL·Windows 실기 재검증 NOT TESTED. 자세한 범위와 잔여는 docs/phase7-step2-validation.md 및 docs/phase7-windows-usb-diagnosis.md. 원격 작업 금지.
+
 # Phase 7-1 백엔드 통합 체크포인트
 
 개발 전용 Rust 명령 관리자 및 가상 ARM/DISARM/MODE를 기존 virtual_input과 runtime mutex에 연결했다. 실제 Tauri 정상·미구현 거부 및 상태 기록과 두 release IPC 격리 PASS. 새 명령 경로의 요청된 안전 경합/오류 주입 Tauri 종단 간 시험 다수가 미완료이므로 P1 유지, Phase 7-2 진입 불가. 상세 docs/phase7-stage1-validation.md. 실제 송신·원격 작업 금지.

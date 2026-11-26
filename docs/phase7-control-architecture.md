@@ -1,3 +1,7 @@
+## Phase 7-2 업데이트
+
+가상 이륙·HOLD·착륙과 방향 기반 수동 입력 모델을 추가했다. 실제 물리나 송신이 아니며 지상/공중 ARM 조건과 권한 중립화를 적용한다. 테스트 및 제한은 `phase7-step2-validation.md` 참조.
+
 # Phase 7-1 백엔드 명령 통합 — 진행 중
 
 개발 simulation/debug에서만 컴파일되는 Rust `flight_command` 관리자를 기존 `virtual_control` 런타임에 포함했다. 기존 runtime mutex 안에서 세션·포커스·안전·기록 상태와 입력 만료를 검사한 후 명령 상태를 변경한다. 별도 IPC/ACL은 추가하지 않고 개발 전용 `virtual_input`에 선택적 요청을 전달한다. release에는 해당 핸들러가 없다. 실제 통신 어댑터는 없다.

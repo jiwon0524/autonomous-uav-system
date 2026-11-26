@@ -887,6 +887,7 @@ pub struct VirtualView {
     reason: String,
     safety: String,
     command: Option<crate::flight_command::View>,
+    aircraft: crate::flight_command::Aircraft,
 }
 impl Runtime {
     // Called with the runtime mutex held, including by stop and watchdog.
@@ -894,6 +895,7 @@ impl Runtime {
     fn revoke(&mut self, connection: &crate::connection::Manager) -> Option<u64> {
         let ticket = self.ticket?;
         self.model.stop();
+        self.commands.neutralize();
         if !connection.release_virtual(ticket) {
             return None;
         }
@@ -982,6 +984,9 @@ impl Runtime {
         let step = now.saturating_duration_since(self.last_step);
         self.last_step = now;
         let state = self.model.advance(now, step);
+        if self.model.authority() != Authority::Control {
+            self.commands.neutralize();
+        }
         let safety = self.safety_state();
         let authority = match self.model.authority() {
             Authority::Offline => "OFFLINE",
@@ -1004,6 +1009,7 @@ impl Runtime {
             },
             safety,
             command: self.commands.view(),
+            aircraft: self.commands.aircraft(),
         }
     }
 }
@@ -1179,6 +1185,7 @@ pub fn virtual_input(
             return Err(err);
         }
     }
+    runtime.commands.manual_step(axes, step);
     // Same mutex protects authority, safety, model and command state; no vehicle transport.
     let event = if let Some(request) = command {
         Some(
@@ -1188,7 +1195,38 @@ pub fn virtual_input(
                 .map_err(str::to_owned)?,
         )
     } else {
-        runtime.commands.advance(ticket, now)
+        // Completion depends on a separate, live virtual-telemetry observation.
+        let observed = runtime.simulated.fields.get("armed").and_then(|a| {
+            runtime.simulated.fields.get("mode").and_then(|m| {
+                if a.status != "LIVE" || m.status != "LIVE" {
+                    return None;
+                }
+                let armed = match a.text.as_deref()? {
+                    "ARMED" => true,
+                    "DISARMED" => false,
+                    _ => return None,
+                };
+                let landed = runtime.simulated.fields.get("landed")?;
+                if landed.status != "LIVE" {
+                    return None;
+                }
+                let airborne = match landed.text.as_deref()? {
+                    "IN_AIR" => true,
+                    "ON_GROUND" => false,
+                    _ => return None,
+                };
+                Some((armed, m.text.clone()?, airborne))
+            })
+        });
+        runtime.commands.advance(
+            ticket,
+            now,
+            observed
+                .as_ref()
+                .map(|(armed, mode, airborne)| (*armed, mode.as_str(), *airborne)),
+            std::env::var_os("FIRESCENE_QA_COMMAND_HOLD").as_deref()
+                == Some(std::ffi::OsStr::new("1")),
+        )
     };
     let (armed, mode) = runtime.commands.model_state();
     let armed_text = if armed { "ARMED" } else { "DISARMED" }.to_owned();
@@ -1198,6 +1236,17 @@ pub fn virtual_input(
     }
     if let Some(field) = runtime.simulated.fields.get_mut("mode") {
         field.text = Some(mode_text);
+    }
+    let aircraft = runtime.commands.aircraft();
+    if let Some(field) = runtime.simulated.fields.get_mut("landed") {
+        field.text = Some(
+            if aircraft.airborne {
+                "IN_AIR"
+            } else {
+                "ON_GROUND"
+            }
+            .into(),
+        );
     }
     if let Some(event) = event {
         if let Err(err) = manager
