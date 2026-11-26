@@ -25,6 +25,7 @@ PARSER.add_argument('--startup-only', action='store_true', help='measure WebDriv
 PARSER.add_argument('--version-only', help='verify the displayed application version')
 PARSER.add_argument('--preflight-only', action='store_true', help='verify read-only preflight screen')
 PARSER.add_argument('--virtual-only', action='store_true', help='verify virtual control integration')
+PARSER.add_argument('--phase7-command-only', action='store_true', help='verify development-only backend commands')
 PARSER.add_argument('--journal-endurance-only', action='store_true', help='check repeated virtual event sessions and ordering')
 PARSER.add_argument('--journal-endurance-batches', type=int, default=3, help='number of 30-session endurance batches')
 PARSER.add_argument('--replay-only', action='store_true', help='verify recording and replay interlock')
@@ -814,6 +815,30 @@ try:
    shutil.copyfile(journals[0],out/'virtual-events.jsonl')
    return f'{len(sessions)} sessions, {len(events)} events, {elapsed:.1f}s; expected per-session order and count, no unexpected or missing records'
   check('virtual journal endurance',endurance)
+  sys.exit(any(x['status']=='FAIL' for x in results))
+ if args.phase7_command_only:
+  wait_for("return !!document.querySelector('.first-run[role=dialog]')")
+  click_text('English');click_text('Skip setup');wait_for("return !document.querySelector('.first-run[role=dialog]')")
+  def backend_commands():
+   menu('비행 제어',1);wait_for("return !!document.querySelector('[aria-label=\"개발용 가상 제어\"]')",15)
+   click_text('가상 제어 시작');wait_for("return document.querySelector('[aria-label=\"개발용 가상 제어\"]')?.innerText.includes('SIMULATION CONTROL')")
+   for kind,expected in [('ARM','가상 ARM: ARMED'),('DISARM','가상 ARM: DISARMED'),('MODE','가상 모드: Hold')]:
+    wait_for("return [...document.querySelectorAll('[aria-label=\"시뮬레이션 명령 상태\"] button')].some(x=>x.textContent==="+repr(kind)+" && !x.disabled)")
+    js("const p=document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]');p.scrollIntoView();[...p.querySelectorAll('button')].find(x=>x.textContent===arguments[0]).click()",kind)
+    wait_for("return document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]')?.innerText.includes('COMPLETED') && document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]')?.innerText.includes("+repr(expected)+")",10)
+   screenshot('backend-command-completed')
+   js("const p=document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]');[...p.querySelectorAll('button')].find(x=>x.textContent==='TAKEOFF').click()")
+   wait_for("return document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"]')?.innerText.includes('REJECTED')",10)
+   blocked=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_replay_start').then(()=>done(false)).catch(()=>done(true))",'args':[]});assert blocked
+   click_text('가상 제어 종료');time.sleep(.5)
+   journals=list(profile.rglob('virtual-control-events.jsonl'));assert len(journals)==1
+   events=[json.loads(line) for line in journals[0].read_text().splitlines()]; states=[e['command'] for e in events if e['code']=='command_state']
+   for kind in ('ARM','DISARM','MODE'):
+    assert [e['status'] for e in states if e['kind']==kind]==['REQUESTED','VALIDATING','PENDING','ACKNOWLEDGED','COMPLETED']
+   assert any(e['kind']=='TAKEOFF' and e['status']=='REJECTED' for e in states)
+   shutil.copyfile(journals[0],out/'command-events.jsonl')
+   return 'backend simulated ARM/DISARM/MODE and unsupported TAKEOFF; state journal and replay interlock'
+  check('phase7 backend command GUI',backend_commands)
   sys.exit(any(x['status']=='FAIL' for x in results))
  if args.virtual_only:
   wait_for("return !!document.querySelector('.first-run[role=dialog]')")

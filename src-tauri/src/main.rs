@@ -2,6 +2,8 @@
 mod camera;
 mod companion;
 mod connection;
+#[cfg(all(feature = "simulation", debug_assertions))]
+mod flight_command;
 mod map;
 mod map3d;
 mod missions;

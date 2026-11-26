@@ -1,3 +1,7 @@
+# Phase 7-1 백엔드 통합 체크포인트
+
+개발 전용 Rust 명령 관리자 및 가상 ARM/DISARM/MODE를 기존 virtual_input과 runtime mutex에 연결했다. 실제 Tauri 정상·미구현 거부 및 상태 기록과 두 release IPC 격리 PASS. 새 명령 경로의 요청된 안전 경합/오류 주입 Tauri 종단 간 시험 다수가 미완료이므로 P1 유지, Phase 7-2 진입 불가. 상세 docs/phase7-stage1-validation.md. 실제 송신·원격 작업 금지.
+
 # Phase 7-1 진행 체크포인트
 
 기준 bfee305, 별도 phase7-flight-control worktree. 실제 기체 제어·새 제어 IPC 없음. 개발 가상 세션에 메모리 명령 상태 연습 UI를 추가했으나 백엔드 권한 관리자·명령 어댑터·기체 상태 연결 및 포괄 GUI/안전 검증은 미완료다. PX4 SITL은 네트워크 격리 실패로 실행하지 않았다. 전체 GUI 재실행 42/42, 새 명령 패널 웹뷰 시험 및 두 release의 가상 IPC 8개 차단 PASS. 상세 docs/phase7-stage1-validation.md. 원격 작업 금지.

@@ -1,11 +1,8 @@
-import {useEffect,useState} from 'react';
-import {begin,locked,request,revoke,transition,type Command} from './flightCommandModel';
+import type {Command} from './flightCommandModel';
+export type CommandView={id:number;session:number;kind:string;status:string;reason:string|null;armed:boolean;mode:string};
 const commands:Command[]=['ARM','DISARM','TAKEOFF','HOLD','LAND','RETURN','MANUAL','MODE'];
-export function SimulationCommands({ticket}:{ticket:number|null}) {
- const [state,setState]=useState(locked);
- useEffect(()=>{setState(ticket===null?revoke:()=>begin(ticket));},[ticket]);
- useEffect(()=>{if(ticket===null)return; const timer=window.setInterval(()=>setState(s=>transition(s,ticket,'tick',performance.now())),100);return()=>clearInterval(timer);},[ticket]);
- const action=(a:'validate'|'submit'|'ack'|'observe'|'reject'|'fail'|'cancel')=>{if(ticket!==null)setState(s=>transition(s,ticket,a,performance.now()));};
- const active=ticket!==null&&state.ticket===ticket&&state.authority==='SIMULATION';
- return <section className="manual-preview" aria-label="시뮬레이션 명령 상태"><h2>시뮬레이션 명령 상태 연습</h2><p>메모리 상태 전환만 수행합니다. 실제 기체 또는 가상 위치에 명령을 보내지 않습니다.</p><p>권한: {active?'SIMULATION':'CONTROL_LOCKED'} · 명령: {state.command||'없음'} · 상태: {state.status}</p><div>{commands.map(c=><button className="connection-button" key={c} disabled={!active||['REQUESTED','VALIDATING','PENDING','ACKNOWLEDGED'].includes(state.status)} onClick={()=>{if(ticket!==null)setState(s=>request(s,ticket,c,performance.now()));}}>{c}</button>)}</div><p>모의 응답: {(['validate','submit','ack','observe','reject','fail','cancel'] as const).map(a=><button className="connection-button" key={a} disabled={!active} onClick={()=>action(a)}>{a}</button>)}</p><small>ACK는 수락일 뿐 동작 완료가 아닙니다. 완료는 별도 모의 관찰입니다. 실제 비행 명령은 잠겨 있습니다.</small></section>;
+export function SimulationCommands({ticket,command,onRequest}:{ticket:number|null;command:CommandView|null;onRequest:(kind:Command)=>void}) {
+ const active=ticket!==null;
+ const busy=!!command&&['REQUESTED','VALIDATING','PENDING','ACKNOWLEDGED'].includes(command.status);
+ return <section className="manual-preview" aria-label="시뮬레이션 명령 상태"><h2>개발용 가상 명령</h2><p>백엔드 메모리 모델 전용 · 실제 기체와 무관 · 비행 물리 시뮬레이션 아님</p><p>권한: {active?'SIMULATION':'CONTROL_LOCKED'} · 명령: {command?.kind||'없음'} · 상태: {command?.status||'LOCKED'}</p><p>가상 ARM: {command?.armed?'ARMED':'DISARMED'} · 가상 모드: {command?.mode||'확인 불가'} {command?.reason||''}</p><div>{commands.map(c=><button className="connection-button" key={c} disabled={!active||busy} onClick={()=>onRequest(c)}>{c}</button>)}</div><small>ACK는 수락일 뿐입니다. 별도 모델 관찰 뒤에 완료를 표시합니다. 실제 비행 명령은 잠겨 있습니다.</small></section>;
 }

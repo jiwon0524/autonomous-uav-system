@@ -311,6 +311,7 @@ fn append_journal_at(dir: &std::path::Path, ticket: u64, code: &str) -> Result<(
             ticket,
             code: code.into(),
             reason: None,
+            command: None,
             time_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -334,7 +335,7 @@ fn append_event_at(dir: &std::path::Path, event: JournalEvent) -> Result<(), Str
     if event.code.is_empty() {
         return Ok(());
     }
-    let line = serde_json::json!({"version":1,"type":"event","source":"VIRTUAL_MEMORY","session":event.ticket,"time_ms":event.time_ms,"code":event.code,"reason":event.reason});
+    let line = serde_json::json!({"version":1,"type":"event","source":"VIRTUAL_MEMORY","session":event.ticket,"time_ms":event.time_ms,"code":event.code,"reason":event.reason,"command":event.command});
     writeln!(file, "{line}").map_err(|_| "가상 이벤트 기록 오류".into())
 }
 struct JournalEvent {
@@ -342,6 +343,7 @@ struct JournalEvent {
     code: String,
     time_ms: u64,
     reason: Option<String>,
+    command: Option<crate::flight_command::View>,
 }
 struct Journal {
     sender: mpsc::SyncSender<JournalEvent>,
@@ -383,6 +385,32 @@ impl Journal {
     fn send(&self, ticket: u64, code: &str) -> Result<(), String> {
         self.send_reason(ticket, code, None)
     }
+    fn send_command(
+        &self,
+        ticket: u64,
+        command: crate::flight_command::View,
+    ) -> Result<(), String> {
+        if !self.healthy() {
+            return Err("가상 이벤트 기록 오류".into());
+        }
+        let event = JournalEvent {
+            ticket,
+            code: "command_state".into(),
+            reason: None,
+            command: Some(command),
+            time_ms: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis() as u64,
+        };
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        if self.sender.try_send(event).is_err() {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            self.failed.store(true, Ordering::SeqCst);
+            return Err("가상 이벤트 큐 오류 · 기록 누락".into());
+        }
+        Ok(())
+    }
     fn send_reason(&self, ticket: u64, code: &str, reason: Option<&str>) -> Result<(), String> {
         if !self.healthy() {
             return Err("가상 이벤트 기록 오류".into());
@@ -391,6 +419,7 @@ impl Journal {
             ticket,
             code: code.into(),
             reason: reason.map(str::to_owned),
+            command: None,
             time_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -829,6 +858,7 @@ struct Runtime {
     simulated: crate::telemetry::View,
     simulated_connection: bool,
     simulated_fault: bool,
+    commands: crate::flight_command::Manager,
 }
 impl Default for Runtime {
     fn default() -> Self {
@@ -841,6 +871,7 @@ impl Default for Runtime {
             simulated: crate::telemetry::View::default(),
             simulated_connection: false,
             simulated_fault: false,
+            commands: crate::flight_command::Manager::default(),
         }
     }
 }
@@ -855,6 +886,7 @@ pub struct VirtualView {
     velocity: Axes,
     reason: String,
     safety: String,
+    command: Option<crate::flight_command::View>,
 }
 impl Runtime {
     // Called with the runtime mutex held, including by stop and watchdog.
@@ -971,6 +1003,7 @@ impl Runtime {
                 String::new()
             },
             safety,
+            command: self.commands.view(),
         }
     }
 }
@@ -1019,6 +1052,11 @@ fn watchdog_tick(manager: &VirtualManager, connection: &crate::connection::Manag
     };
     if let Some(reason) = reason {
         let had_fault = runtime.simulated_fault;
+        if let Some(command) = runtime.commands.cancel() {
+            if let (Some(ticket), Some(log)) = (runtime.ticket, manager.journal.get()) {
+                let _ = log.send_command(ticket, command);
+            }
+        }
         if let Some(ticket) = runtime.revoke(connection) {
             // No new session can start until the runtime lock is released.
             // Logging failure must never undo the already completed revoke.
@@ -1069,6 +1107,7 @@ pub fn virtual_start(
     runtime.model_session = session;
     runtime.last_step = Instant::now();
     runtime.reset_simulated_safety();
+    runtime.commands.start();
     if runtime.safety_state() != "NORMAL" {
         runtime.model.stop();
         runtime.ticket = None;
@@ -1093,6 +1132,7 @@ pub fn virtual_input(
     ticket: u64,
     sequence: u64,
     axes: Axes,
+    command: Option<crate::flight_command::Request>,
 ) -> Result<VirtualView, String> {
     // Window APIs may need the GUI thread. Never wait for it while holding the
     // runtime mutex needed by the independent watchdog.
@@ -1107,7 +1147,7 @@ pub fn virtual_input(
         runtime.model.lock();
         return Err("가상 이벤트 기록 오류 · 가상 입력 잠김".into());
     }
-    if !window_usable {
+    if !window_usable || manager.focus_lost.load(Ordering::SeqCst) {
         runtime.model.lock();
         journal(&app, ticket, "focus_lost_lock")?;
         return Err("주 창 포커스 상실 또는 최소화 · 가상 입력 잠김".into());
@@ -1135,6 +1175,37 @@ pub fn virtual_input(
     }
     if previous != Axes::default() && axes == Axes::default() {
         if let Err(err) = journal(&app, ticket, "input_reset") {
+            runtime.model.lock();
+            return Err(err);
+        }
+    }
+    // Same mutex protects authority, safety, model and command state; no vehicle transport.
+    let event = if let Some(request) = command {
+        Some(
+            runtime
+                .commands
+                .request(ticket, request, now)
+                .map_err(str::to_owned)?,
+        )
+    } else {
+        runtime.commands.advance(ticket, now)
+    };
+    let (armed, mode) = runtime.commands.model_state();
+    let armed_text = if armed { "ARMED" } else { "DISARMED" }.to_owned();
+    let mode_text = mode.to_owned();
+    if let Some(field) = runtime.simulated.fields.get_mut("armed") {
+        field.text = Some(armed_text);
+    }
+    if let Some(field) = runtime.simulated.fields.get_mut("mode") {
+        field.text = Some(mode_text);
+    }
+    if let Some(event) = event {
+        if let Err(err) = manager
+            .journal
+            .get()
+            .ok_or("가상 이벤트 기록 미준비")?
+            .send_command(ticket, event)
+        {
             runtime.model.lock();
             return Err(err);
         }
@@ -1168,6 +1239,11 @@ pub fn virtual_stop(
         return Err("가상 세션이 일치하지 않습니다".into());
     }
     let had_fault = runtime.simulated_fault;
+    if let Some(command) = runtime.commands.cancel() {
+        if let Some(log) = manager.journal.get() {
+            let _ = log.send_command(ticket, command);
+        }
+    }
     if runtime.revoke(&connection).is_none() {
         return Err("가상 권한 해제 오류".into());
     }
