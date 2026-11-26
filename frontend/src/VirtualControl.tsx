@@ -1,3 +1,4 @@
+import {SimulationCommands} from "./SimulationCommands";
 import {useEffect,useReducer,useRef,useState} from 'react';
 import {invoke,isTauri} from '@tauri-apps/api/core';
 import {axes,initialPreview,isEditable,KEY_BINDINGS,previewReducer} from './manualInput';
@@ -21,5 +22,5 @@ export function VirtualControl() {
  if(!available)return null;
  const a=axes(input.held);return <section className="manual-preview" aria-label="개발용 가상 제어"><h2>개발용 가상 제어</h2><p>독립 메모리 모델 · 실제 기체와 무관 · 비행 물리 시뮬레이션 아님</p><p>권한: {view?.authority||'OFFLINE'} {view?.reason}</p><button className="connection-button" onClick={()=>ticket.current===null?void start():stop()}>{ticket.current===null?'가상 제어 시작':'가상 제어 종료'}</button> <button className="connection-button" disabled={ticket.current===null} onClick={()=>dispatch({type:'clear'})}>입력 초기화</button>{error&&<p role="status">{error}</p>}
  {view&&<><p>모의 안전 상태: {view.safety} · 실제 기체 상태 아님</p><p>모의 위험: {([['connection_loss','연결 손실'],['battery_low','배터리 부족'],['gps_loss','GPS 손실'],['attitude_loss','자세 지연'],['sensor_stale','센서 지연']] as const).map(([fault,label])=><button key={fault} className="connection-button" onClick={()=>{const id=ticket.current;if(id!==null)void invoke<View>('virtual_fault',{ticket:id,fault}).then(()=>{if(ticket.current===id){setError(`모의 ${label} · 가상 제어 잠김`);stop();}}).catch(e=>setError(String(e)));}}>{label}</button>)}</p></>}
- <p>W/S 전후 · A/D 좌우 · ↑/↓ 상승 · ←/→ 회전 · Space 초기화 · Esc 종료</p><p>입력 · 전후 {a.forward} · 좌우 {a.right} · 상승 {a.up} · 회전 {a.yaw}</p><p>가상 위치 N {view?.north.toFixed(2)??'—'} · E {view?.east.toFixed(2)??'—'} · 높이 {view?.up.toFixed(2)??'—'} · 방향 {view?.yaw_deg.toFixed(1)??'—'}°</p><p>가상 속도 {view?`${view.velocity.forward}, ${view.velocity.right}, ${view.velocity.up}, ${view.velocity.yaw}`:'—'}</p><small>입력 초기화는 실제 기체 정지 또는 모터 정지가 아닙니다. 실제 비행 명령 잠김.</small></section>;
+ <p>W/S 전후 · A/D 좌우 · ↑/↓ 상승 · ←/→ 회전 · Space 초기화 · Esc 종료</p><p>입력 · 전후 {a.forward} · 좌우 {a.right} · 상승 {a.up} · 회전 {a.yaw}</p><p>가상 위치 N {view?.north.toFixed(2)??'—'} · E {view?.east.toFixed(2)??'—'} · 높이 {view?.up.toFixed(2)??'—'} · 방향 {view?.yaw_deg.toFixed(1)??'—'}°</p><p>가상 속도 {view?`${view.velocity.forward}, ${view.velocity.right}, ${view.velocity.up}, ${view.velocity.yaw}`:'—'}</p><small>입력 초기화는 실제 기체 정지 또는 모터 정지가 아닙니다. 실제 비행 명령 잠김.</small><SimulationCommands ticket={view?.ticket ?? null}/></section>;
 }

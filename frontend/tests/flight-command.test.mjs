@@ -1,0 +1,7 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {begin,locked,request,revoke,transition} from '../src/flightCommandModel.ts';
+test('real and offline contexts cannot request simulation commands',()=>{let s=locked();assert.equal(request(s,1,'ARM',0),s);for(const authority of ['OFFLINE','READ_ONLY','CONTROL_READY','CONTROL_ACTIVE','FAILSAFE']){let x={...begin(1),authority};assert.equal(request(x,1,'ARM',0),x);}});
+test('acknowledgement and observation are separate and stale tickets fail',()=>{let s=begin(42);s=request(s,42,'TAKEOFF',0);assert.equal(s.status,'REQUESTED');assert.equal(transition(s,41,'validate',1),s);s=transition(s,42,'validate',1);s=transition(s,42,'submit',2);assert.equal(request(s,42,'ARM',3),s);s=transition(s,42,'ack',3);assert.equal(s.status,'ACKNOWLEDGED');s=transition(s,42,'observe',4);assert.equal(s.status,'COMPLETED');});
+test('timeout and revocation cannot restore a pending request',()=>{let s=request(begin(8),8,'LAND',0);s=transition(s,8,'validate',1);s=transition(s,8,'submit',2);s=transition(s,8,'tick',5000);assert.equal(s.status,'TIMEOUT');assert.equal(transition(s,8,'ack',5001),s);s=revoke(s);assert.equal(s.status,'CANCELLED');assert.equal(request(s,8,'ARM',5002),s);});
+test('rejected and failed outcomes stay distinct',()=>{let s=request(begin(2),2,'ARM',0);s=transition(s,2,'validate',1);s=transition(s,2,'reject',2);assert.equal(s.status,'REJECTED');s=request(s,2,'HOLD',3);s=transition(s,2,'validate',4);s=transition(s,2,'submit',5);s=transition(s,2,'fail',6);assert.equal(s.status,'FAILED');});
