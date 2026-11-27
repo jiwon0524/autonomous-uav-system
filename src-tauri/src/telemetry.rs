@@ -236,6 +236,15 @@ impl Store {
                     comp,
                 );
             }
+            // Output channels are raw reported PWM values, not motor RPM or a verified mapping.
+            MavMessage::SERVO_OUTPUT_RAW(m) if m.port <= 1 => {
+                let values = [m.servo1_raw, m.servo2_raw, m.servo3_raw, m.servo4_raw,
+                    m.servo5_raw, m.servo6_raw, m.servo7_raw, m.servo8_raw];
+                for (i, value) in values.into_iter().enumerate() {
+                    self.put(&format!("servo_output_{}_{}", m.port, i + 1),
+                        Some(value as f64), "µs", "SERVO_OUTPUT_RAW", 2000, sys, comp);
+                }
+            }
             MavMessage::SYS_STATUS(m) => {
                 self.put(
                     "sensors_present",
@@ -609,6 +618,24 @@ mod tests {
         MavlinkReader::new(std::io::Cursor::new(b))
             .read_any_raw_message::<MavMessage>()
             .unwrap()
+    }
+    #[test]
+    fn servo_outputs_are_raw_bounded_by_port_and_expire() {
+        let mut s = Store::default();
+        s.consume(&raw(MavMessage::SERVO_OUTPUT_RAW(SERVO_OUTPUT_RAW_DATA {
+            port: 0, servo1_raw: 1234, servo2_raw: 0, ..SERVO_OUTPUT_RAW_DATA::DEFAULT
+        })));
+        let v = s.view();
+        assert_eq!(v.fields["servo_output_0_1"].value, Some(1234.0));
+        assert_eq!(v.fields["servo_output_0_2"].value, Some(0.0));
+        assert_eq!(v.fields["servo_output_0_1"].unit, "µs");
+        assert_eq!(v.fields["servo_output_0_1"].source, "SERVO_OUTPUT_RAW");
+        s.fields.get_mut("servo_output_0_1").unwrap().at = Instant::now() - std::time::Duration::from_secs(3);
+        assert_eq!(s.view().fields["servo_output_0_1"].status, "STALE");
+        s.consume(&raw(MavMessage::SERVO_OUTPUT_RAW(SERVO_OUTPUT_RAW_DATA {
+            port: 2, servo1_raw: 2000, ..SERVO_OUTPUT_RAW_DATA::DEFAULT
+        })));
+        assert!(!s.view().fields.contains_key("servo_output_2_1"));
     }
     #[test]
     fn units_invalid_and_freshness_are_per_field() {
