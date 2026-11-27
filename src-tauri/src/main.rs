@@ -6,6 +6,8 @@ mod connection;
 mod flight_command;
 #[cfg(all(feature = "simulation", debug_assertions))]
 mod sitl_contract;
+#[cfg(all(feature = "simulation", debug_assertions))]
+mod sitl_adapter;
 mod map;
 mod map3d;
 mod missions;
