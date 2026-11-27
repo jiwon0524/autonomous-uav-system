@@ -207,3 +207,7 @@ User reports QGC connection, real F450 motor operation/takeoff/landing and a Fir
 ## 2026-11-27 approved storage cleanup and offline SITL work
 
 User canceled VM and approved only the specified eight cache/build directories. Cleanup gained 26167975936 bytes by df; two .deb SHA-256 values were unchanged. `389e7fd` adds an offline, unregistered lifecycle prototype; no transport, ACK mapping, interlock, watchdog or real SITL test. Tests, risks, cleanup details and evidence are in `docs/phase7-ubuntu-cleanup-sitl.md`. Actual aircraft commands remain locked.
+
+## 2026-11-27 PX4 v1.16 host preparation
+
+Independent `/home/jiwon/FireScene-Development/PX4-v1.16.0-sitl` checkout at v1.16.0 and recursive submodules prepared, `make px4_sitl_default -j4` build PASS; no PX4 or Gazebo launch. Host Ethernet and Tailscale routes prevent demonstrating aircraft isolation. At product commit 389e7fd, actual debug internal-model GUI flight and normal/simulation release IPC checks PASS, with evidence under `~/FireScene-evidence/phase7/px4-integration/v116-host-preparation/`. Source/binary hashes, user-side isolation checks and unresolved SITL adapter in `docs/phase7-v116-host-preparation.md`. Actual PX4 SITL and commands remain NOT TESTED.
