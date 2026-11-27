@@ -199,3 +199,7 @@ PX4 SITL remains NOT TESTED; follow the isolated VM procedure above. Windows COM
 ## 2026-11-27 PX4 control integration continuation
 
 User reports QGC connection, real F450 motor operation/takeoff/landing and a FireScene connection, plus incorrect hardware connection as prior COM4 cause; none independently verified here. `cd5b339` adds receive-only SERVO_OUTPUT_RAW channels with bounded port and freshness; actual RPM/motor mapping and physical tests are not claimed. Tests, evidence path, missing session-consistency guarantee and SITL adapter/isolation limitations are in `docs/phase7-px4-integration-validation.md`. Actual command transmission remains locked.
+
+## 2026-11-27 SITL integration priority
+
+`b39b792` gates maintenance ARM/output data by matching backend session generation; its scope and stale-poll limitation are in `docs/phase7-sitl-control-boundary.md`. `83b339c` adds only a development-only type contract and observation filter: no implementation, IPC, manager integration, ACK processing or network transport. Rust/frontend checks passed; current actual GUI, release IPC, SITL and aircraft commands remain NOT TESTED. User must prepare an isolated VM before SITL work.
