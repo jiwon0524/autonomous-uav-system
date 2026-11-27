@@ -87,6 +87,7 @@ pub struct Snapshot {
 }
 #[derive(Serialize)]
 pub struct ConnectionSummary {
+    session_id: u64,
     build_commit: &'static str,
     previous_failure: Option<PreviousFailure>,
     diagnostics: Diagnostics,
@@ -477,6 +478,7 @@ impl Manager {
         let mut snapshot = self.snapshot.lock().unwrap();
         assess(&mut snapshot);
         ConnectionSummary {
+            session_id: snapshot.safety.session,
             build_commit: env!("FIRESCENE_BUILD_COMMIT"),
             previous_failure: snapshot.previous_failure.clone(),
             diagnostics: snapshot.diagnostics.clone(),

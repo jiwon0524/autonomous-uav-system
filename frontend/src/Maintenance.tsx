@@ -7,7 +7,8 @@ export function Maintenance({connection}:{connection:Connection}) {
   const armed=telemetry.fields.armed;
   const [notes,setNotes]=useState<string[]>([]);
   const active=connection.phase==='CONNECTED' && connection.vehicle!==null;
-  const outputs=activeOutputFields(telemetry.fields,connection);
+  const matchingSession=sameSession(connection,telemetry.session_id);
+  const outputs=matchingSession ? activeOutputFields(telemetry.fields,connection) : [];
 
   return <section id="settings-maintenance" className="connection-panel" aria-label="기체 정비 및 모터 진단">
     <div className="section-heading"><h2>기체 정비 및 모터 진단</h2><span>읽기 전용 · 실제 모터 잠김</span></div>
@@ -15,7 +16,7 @@ export function Maintenance({connection}:{connection:Connection}) {
     <dl className="state-list">
       <div><dt>연결 상태</dt><dd>{active ? sourceText(connection) : 'OFFLINE · 기체 미확인'}</dd></div>
       <div><dt>기체 종류</dt><dd>{active ? `HEARTBEAT 유형 ${connection.vehicle!.vehicle_type} · 출처 미검증` : '확인 불가'}</dd></div>
-      <div><dt>ARM 상태</dt><dd>{active && armed?.status==='LIVE' ? `${armed.text ?? '확인 불가'} · 수신값` : '확인 불가'}</dd></div>
+      <div><dt>ARM 상태</dt><dd>{active && matchingSession && armed?.status==='LIVE' ? `${armed.text ?? '확인 불가'} · 수신값` : '확인 불가'}</dd></div>
       <div><dt>출력 채널 원시값</dt><dd>{outputs.length ? outputs.map(({label,value})=><span key={label}>{label}: {value} µs · </span>) : '미수신 또는 오래됨'}</dd></div>
       <div><dt>모터별 진단</dt><dd>실제 기체 데이터 미지원 · 상태 확인 불가</dd></div>
       <div><dt>F450 구조</dt><dd>4개 모터 구성 참고 · 실제 기체 구성과 배치 미확인</dd></div>
@@ -38,4 +39,9 @@ function activeOutputFields(fields:ReturnType<typeof useTelemetry>['fields'], co
     return f?.status==='LIVE' && f.value!==null && f.system_id===connection.vehicle!.system_id && f.component_id===connection.vehicle!.component_id
       ? [{label:`포트 ${port} 채널 ${i+1}`,value:f.value}] : [];
   }).flat());
+}
+
+// Both values must come from the same backend connection generation.
+export function sameSession(connection:Connection, telemetrySession:number|undefined) {
+  return connection.phase==='CONNECTED' && Number.isSafeInteger(connection.session_id) && connection.session_id! > 0 && connection.session_id===telemetrySession;
 }

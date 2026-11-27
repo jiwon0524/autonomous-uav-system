@@ -3,7 +3,7 @@ import { invoke, isTauri } from '@tauri-apps/api/core';
 import type { Connection } from './Connection';
 type Field = { value: number | null; text: string | null; unit: string; status: 'LIVE' | 'STALE' | 'INVALID'; timestamp_ms: number; source: string; system_id: number; component_id: number };
 type Point = { timestamp_ms:number; value:number|null };
-export type View = { fields: Record<string,Field>; graphs: Record<string,Point[]>; connected: boolean };
+export type View = { fields: Record<string,Field>; graphs: Record<string,Point[]>; connected: boolean; session_id?: number };
 export type SafetyEvent = { id:number; code:string; severity:string; message:string; occurred_ms:number; resolved_ms:number|null; resolution:string|null; acknowledged:boolean; session:number; system_id:number|null; component_id:number|null; source:string; message_source:string|null };
 export type SafetyView = { reachable?:boolean; overall:string; connection:string; battery:string; gps:string; sensors:string; freshness:string; armed:string; mode:string; landed:string; source:string; session:number; events:SafetyEvent[] };
 export const emptySafety: SafetyView = { reachable:false,overall:'UNKNOWN',connection:'UNKNOWN',battery:'UNKNOWN',gps:'UNKNOWN',sensors:'UNKNOWN',freshness:'UNKNOWN',armed:'UNKNOWN',mode:'UNKNOWN',landed:'UNKNOWN',source:'OFFLINE',session:0,events:[] };
@@ -19,7 +19,7 @@ function subscribe(fn:()=>void) {
       try {
         const state=await Promise.race([invoke<Connection & {telemetry:View; safety:SafetyView}>('connection_status'), new Promise<never>((_,reject)=>{deadline=window.setTimeout(()=>reject(new Error('상태 조회 시간 초과')),1500);})]);
         if(token!==generation)return;
-        current=state.phase==='CONNECTED' ? {...state.telemetry,connected:true} : empty; safetyCurrent=state.safety ? {...state.safety,reachable:true} : emptySafety;
+        current=state.phase==='CONNECTED' ? {...state.telemetry,connected:true,session_id:state.safety?.session} : empty; safetyCurrent=state.safety ? {...state.safety,reachable:true} : emptySafety;
       } catch {
         if(token!==generation)return;
         current=empty; safetyCurrent={...safetyCurrent,reachable:false,overall:'UNKNOWN',connection:'UNKNOWN',battery:'UNKNOWN',gps:'UNKNOWN',sensors:'UNKNOWN',freshness:'UNKNOWN',armed:'UNKNOWN',mode:'UNKNOWN',landed:'UNKNOWN'};
