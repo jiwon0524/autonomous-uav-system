@@ -203,3 +203,7 @@ User reports QGC connection, real F450 motor operation/takeoff/landing and a Fir
 ## 2026-11-27 SITL integration priority
 
 `b39b792` gates maintenance ARM/output data by matching backend session generation; its scope and stale-poll limitation are in `docs/phase7-sitl-control-boundary.md`. `83b339c` adds only a development-only type contract and observation filter: no implementation, IPC, manager integration, ACK processing or network transport. Rust/frontend checks passed; current actual GUI, release IPC, SITL and aircraft commands remain NOT TESTED. User must prepare an isolated VM before SITL work.
+
+## 2026-11-27 approved storage cleanup and offline SITL work
+
+User canceled VM and approved only the specified eight cache/build directories. Cleanup gained 26167975936 bytes by df; two .deb SHA-256 values were unchanged. `389e7fd` adds an offline, unregistered lifecycle prototype; no transport, ACK mapping, interlock, watchdog or real SITL test. Tests, risks, cleanup details and evidence are in `docs/phase7-ubuntu-cleanup-sitl.md`. Actual aircraft commands remain locked.
