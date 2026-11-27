@@ -4,6 +4,8 @@ mod companion;
 mod connection;
 #[cfg(all(feature = "simulation", debug_assertions))]
 mod flight_command;
+#[cfg(all(feature = "simulation", debug_assertions))]
+mod sitl_contract;
 mod map;
 mod map3d;
 mod missions;
