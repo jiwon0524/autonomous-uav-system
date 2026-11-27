@@ -195,3 +195,7 @@ PX4 SITL remains NOT TESTED; follow the isolated VM procedure above. Windows COM
 ## 2026-11-27 QGroundControl integration continuation
 
 +Product checkpoint `8dd095b` adds a read-only maintenance panel and temporary simulated notes, with no actual motor test or output telemetry. No Windows serial defect was established; COM4 RX 0 diagnosis and read-only policy remain unchanged. QGC source and license observations, version uncertainty, tests and open work are in `docs/phase7-qgc-integration-review.md`. TypeScript/frontend/Vite and Rust default/simulation with permissions passed at the product checkpoint; focused maintenance rendering/lock test passed afterward. Actual GUI, current release IPC, PX4 SITL and hardware were not tested. Full connection-target distinction, GUI interlocks, QGC compatibility and full source/license review remain open.
+
+## 2026-11-27 PX4 control integration continuation
+
+User reports QGC connection, real F450 motor operation/takeoff/landing and a FireScene connection, plus incorrect hardware connection as prior COM4 cause; none independently verified here. `cd5b339` adds receive-only SERVO_OUTPUT_RAW channels with bounded port and freshness; actual RPM/motor mapping and physical tests are not claimed. Tests, evidence path, missing session-consistency guarantee and SITL adapter/isolation limitations are in `docs/phase7-px4-integration-validation.md`. Actual command transmission remains locked.
