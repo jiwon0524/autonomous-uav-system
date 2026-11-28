@@ -14,6 +14,10 @@ experimental-vworld-3d = []
 name = "telemetry_feed"
 required-features = ["simulation"]
 
+[[example]]
+name = "sitl_receive_probe"
+required-features = ["simulation"]
+
 [build-dependencies]
 tauri-build = { version = "2", features = [] }
 
