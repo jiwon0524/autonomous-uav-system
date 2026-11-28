@@ -14,6 +14,15 @@ pub fn map3d_is_open(app: AppHandle) -> bool {
 }
 
 #[tauri::command]
+pub fn close_map3d(app: AppHandle) -> Result<(), String> {
+    use tauri::Manager;
+    if let Some(window) = app.get_webview_window("map3d") {
+        window.close().map_err(|_| "3D 창을 닫지 못했습니다")?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
 pub fn open_map3d(app: AppHandle, lon: f64, lat: f64, radius: Option<f64>) -> Result<(), String> {
     if !lon.is_finite()
         || !lat.is_finite()
@@ -49,6 +58,22 @@ fn open_window(app: AppHandle, lon: f64, lat: f64, radius: Option<f64>) -> Resul
     if app.get_webview_window("map3d").is_some() {
         return Err("3D 창이 이미 열려 있습니다".into());
     }
+    // Development-only: a named local certificate may be pinned for the
+    // localhost test server. Never accept arbitrary hosts or disable TLS.
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    let local_cert = if let Some(path) = std::env::var_os("FIRESCENE_QA_3D_CERT") {
+        if url.host_str() != Some("localhost") {
+            return Err("시험 인증서는 localhost에만 사용할 수 있습니다".into());
+        }
+        let pem = std::fs::read_to_string(path).map_err(|_| "시험 인증서를 읽을 수 없습니다")?;
+        if pem.len() > 16384 {
+            return Err("시험 인증서 크기 오류".into());
+        }
+        gio::TlsCertificate::from_pem(&pem).map_err(|_| "시험 인증서를 읽을 수 없습니다")?;
+        Some(pem)
+    } else {
+        None
+    };
     let base = url.clone();
     // The explicitly configured HTTPS host receives the same client key it would
     // receive from a user typing it into that page. It never gains file access.
@@ -66,7 +91,15 @@ fn open_window(app: AppHandle, lon: f64, lat: f64, radius: Option<f64>) -> Resul
         "lon={lon}&lat={lat}&radius={}",
         radius.unwrap_or(0.0)
     )));
-    let map = WebviewWindowBuilder::new(&app, "map3d", WebviewUrl::External(url))
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    let initial_url = if local_cert.is_some() {
+        tauri::Url::parse("about:blank").unwrap()
+    } else {
+        url.clone()
+    };
+    #[cfg(not(all(target_os = "linux", debug_assertions)))]
+    let initial_url = url.clone();
+    let map = WebviewWindowBuilder::new(&app, "map3d", WebviewUrl::External(initial_url))
         .title("FireScene GCS · VWorld 3D · 실험")
         .inner_size(1200.0, 800.0)
         .initialization_script(&initialize)
@@ -79,6 +112,20 @@ fn open_window(app: AppHandle, lon: f64, lat: f64, radius: Option<f64>) -> Resul
         })
         .build()
         .map_err(|_| "3D 창 생성 실패")?;
+    #[cfg(all(target_os = "linux", debug_assertions))]
+    if let Some(pem) = local_cert {
+        use webkit2gtk::{WebContextExt, WebViewExt};
+        let destination = url.to_string();
+        map.with_webview(move |view| {
+            if let (Ok(cert), Some(context)) =
+                (gio::TlsCertificate::from_pem(&pem), view.inner().context())
+            {
+                context.allow_tls_certificate_for_host(&cert, "localhost");
+                view.inner().load_uri(&destination);
+            }
+        })
+        .map_err(|_| "시험 인증서 적용 실패")?;
+    }
     let main = app.clone();
     map.on_window_event(move |event| {
         if matches!(event, WindowEvent::Destroyed) {

@@ -876,6 +876,7 @@ checksum = "1c66915cc5391097de7a2b0b972e8505aa33c0df401fd3a6811dbdb32881ba48"
 name = "firescene-gcs"
 version = "0.1.1"
 dependencies = [
+ "gio",
  "libc",
  "mavlink",
  "reqwest",
@@ -884,6 +885,7 @@ dependencies = [
  "serialport",
  "tauri",
  "tauri-build",
+ "webkit2gtk",
  "windows-sys 0.61.2",
 ]
 

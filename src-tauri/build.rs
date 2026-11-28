@@ -57,6 +57,7 @@ fn main() {
             "replay_guard_required",
             "map3d_available",
             "map3d_is_open",
+            "close_map3d",
             "open_map3d",
         ]),
     ))

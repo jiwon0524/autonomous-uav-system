@@ -23,7 +23,7 @@ html,body{margin:0;width:100%;height:100%;background:#141617;color:#f0f1ee;font:
 <body>
 <header><strong>VWorld 3D · 실험 기능</strong><p>사전 공간정보 · 실시간 화재 또는 건물 내부 정보가 아닙니다. 비행 안전거리나 허용 구역을 표시하지 않습니다.</p></header>
 <div id="setup"><p>VWorld에 등록된 이 HTTPS 페이지에서 API 키를 입력하세요. 키는 이 탭의 세션 저장소에 남으며 제공자 요청에 포함됩니다.</p><input id="key" type="password" autocomplete="off" aria-label="VWorld API 키"><button id="save">3D 지도 시작</button><button id="clear">키 지우기</button></div>
-<div class="toolbar"><button data-view="north">북쪽</button><button data-view="south">남쪽</button><button data-view="east">동쪽</button><button data-view="west">서쪽</button><button data-view="top">상단</button><button data-view="reset">초기화</button><span id="status" role="status">준비 중</span></div>
+<div class="toolbar"><button data-view="north">북쪽</button><button data-view="south">남쪽</button><button data-view="east">동쪽</button><button data-view="west">서쪽</button><button data-view="top">상단</button><button data-view="reset">초기화</button><span>방위 기준 · 건물의 실제 정면과 무관</span><span id="status" role="status">준비 중</span></div>
 <div id="map" aria-label="VWorld 3D 지도"></div>
 <script>
 (function () {
