@@ -4,9 +4,9 @@
   "version": "0.1.1",
   "identifier": "org.firescene.gcs",
   "build": {
-    "beforeDevCommand": "npm run dev -- --port 1420 --strictPort",
+    "beforeDevCommand": { "script": "npm run dev -- --port 1420 --strictPort", "cwd": "../frontend" },
     "devUrl": "http://127.0.0.1:1420",
-    "beforeBuildCommand": "npm run build",
+    "beforeBuildCommand": { "script": "npm run build", "cwd": "../frontend" },
     "frontendDist": "../frontend/dist"
   },
   "app": {
