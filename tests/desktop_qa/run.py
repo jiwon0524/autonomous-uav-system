@@ -1401,12 +1401,22 @@ try:
   check('simulation heartbeat receive',sim_connect)
   def compact_live_status():
    command('POST','/window/rect',{'width':910,'height':512}); menu('종합 관제',0)
-   wait_for("return document.querySelector('.status-strip')?.innerText.includes('시뮬레이션')")
+   wait_for("return document.querySelector('.status-strip')?.innerText.includes('UNVERIFIED SIMULATION SOURCE')")
    assert js("const b=document.querySelector('.header-context b'),old=b.textContent;b.textContent='임무'.repeat(50);const buttons=[...document.querySelectorAll('.header button')],ok=b.scrollWidth>b.clientWidth&&buttons.every(e=>e.getBoundingClientRect().right<=innerWidth);b.textContent=old;return ok")
+   js("const d=document.querySelector('.overview-shell .map-info-disclosure'); if(d.open)d.querySelector('summary').click()")
+   wait_for("return !document.querySelector('.overview-shell .map-info-disclosure')?.open")
    size=js("const e=document.querySelector('.overview-shell .map-canvas'),w=document.querySelector('.overview-workspace');return {height:e.getBoundingClientRect().height,scroll:w.scrollHeight-w.clientHeight}")
    screenshot('compact-live-overview')
    assert size['height']>=150, f'compact map canvas too short: {size}'
    assert size['scroll']<=1, f'compact overview has nested workspace overflow: {size}'
+   js("document.querySelector('.overview-shell .map-info-disclosure summary').click()")
+   wait_for("return document.querySelector('.overview-shell .map-info-disclosure')?.open")
+   panel=js("const m=document.querySelector('.overview-shell .map-real'),c=m.querySelector('.map-canvas'),i=m.querySelector('.map-info');const a=c.getBoundingClientRect(),b=i.getBoundingClientRect();return {height:a.height,separate:b.top>=a.bottom-1,scrollable:m.scrollHeight>m.clientHeight,overflow:getComputedStyle(m).overflowY}")
+   assert panel['height']>=180 and panel['separate'] and panel['scrollable'] and panel['overflow'] in ('auto','scroll'), f'map information covers or compresses map: {panel}'
+   js("const m=document.querySelector('.overview-shell .map-real');m.scrollTop=m.scrollHeight")
+   screenshot('compact-map-information')
+   js("document.querySelector('.overview-shell .map-info-disclosure summary').click()")
+   wait_for("return !document.querySelector('.overview-shell .map-info-disclosure')?.open")
    assert js("return document.querySelector('.status-strip .safety-banner')?.getAttribute('aria-label')?.includes(' · ')")
    assert js("const s=document.querySelector('.status-strip'),a=s.querySelector('.safety-banner'),l=s.querySelector('.strip-lock');const inside=e=>{const r=e.getBoundingClientRect();return r.right<=innerWidth&&r.bottom<=innerHeight};return s.scrollWidth<=s.clientWidth+1&&inside(a)&&inside(l)")
    e=command('POST','/element',{'using':'css selector','value':'[aria-label="위치 검색"]'}); eid=e['element-6066-11e4-a52e-4f735466cecf']; command('POST','/element/'+eid+'/clear',{}); command('POST','/element/'+eid+'/value',{'text':'동의대학교'}); click_text('검색')
@@ -1442,11 +1452,11 @@ try:
   def recording():
    menu('비행 기록',7); wait_for("return !!document.querySelector('[aria-label=\"기록 이름\"]')")
    e=command('POST','/element',{'using':'css selector','value':'[aria-label="기록 이름"]'}); eid=e['element-6066-11e4-a52e-4f735466cecf']; command('POST','/element/'+eid+'/value',{'text':'QA synthetic recording'})
-   click_text('기록 시작'); wait_for("return document.body.innerText.includes('기록 중 ·')",10); wait_for("return document.body.innerText.includes('배터리 부족')",15)
+   click_text('기록 시작'); wait_for("return document.body.innerText.includes('기록 중 ·')",10); time.sleep(2)
    click_text('기록 종료'); wait_for("return document.querySelector('.recordings-page .source-label')?.innerText.includes('기록 중 아님')",12); wait_for("return [...document.querySelectorAll('.recording-list button')].some(e=>e.textContent.includes('QA synthetic recording'))",12)
    js("[...document.querySelectorAll('.recording-list button')].find(e=>e.textContent.includes('QA synthetic recording')).click()")
    wait_for("return document.body.innerText.includes('REPLAY · 과거 기록')",10)
-   screenshot('recording-replay-synthetic')
+   wait_for("return [...document.querySelectorAll('.replay-event')].some(e=>e.innerText.includes('배터리 부족'))",15); screenshot('recording-replay-synthetic')
    js("setTimeout(()=>document.querySelector('.replay-panel .danger-action').click(),0)")
    try:
     deadline=time.monotonic()+5; message=None
