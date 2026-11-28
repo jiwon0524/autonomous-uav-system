@@ -21,6 +21,7 @@ pub(crate) struct SitlAdapter {
     started: Instant,
     deadline: Instant,
     acked: Option<Instant>,
+    last_observation: Option<Instant>,
     desired: Desired,
     status: Status,
 }
@@ -55,6 +56,7 @@ impl SitlAdapter {
             started: now,
             deadline,
             acked: None,
+            last_observation: None,
             desired,
             status: Status::Pending,
         })
@@ -108,8 +110,17 @@ impl SitlAdapter {
             (Desired::ModeHold, ObservationValue::Mode(mode)) => mode == "Hold",
             (Desired::Airborne, ObservationValue::Airborne(airborne)) => *airborne,
             (Desired::Landed, ObservationValue::Airborne(airborne)) => !*airborne,
-            _ => false,
+            _ => return,
         };
+        // Receive timestamps order processing of observations already accepted
+        // by a caller. They do not authenticate senders or detect wire replay.
+        if self
+            .last_observation
+            .is_some_and(|last| value.received <= last)
+        {
+            return;
+        }
+        self.last_observation = Some(value.received);
         if matched {
             self.status = Status::Completed;
         }
@@ -222,6 +233,26 @@ mod tests {
             &event(1, 21, ObservationValue::Airborne(true)),
             t + Duration::from_millis(22),
         );
+        assert_eq!(*a.status(), Status::Completed);
+    }
+
+    #[test]
+    fn out_of_order_or_duplicate_observation_cannot_override_newer_state() {
+        let t = Instant::now();
+        let mut a =
+            SitlAdapter::new(SessionId(1), &request("TAKEOFF"), t, Duration::from_secs(2)).unwrap();
+        a.ack(SessionId(1), 7, true, t + Duration::from_millis(1));
+        let event = |session, ms, value| Observation {
+            session: SessionId(session),
+            received: t + Duration::from_millis(ms),
+            value: ObservationValue::Airborne(value),
+        };
+        a.observe(&event(1, 20, false), t + Duration::from_millis(21));
+        a.observe(&event(1, 19, true), t + Duration::from_millis(22));
+        a.observe(&event(1, 20, true), t + Duration::from_millis(23));
+        a.observe(&event(2, 100, false), t + Duration::from_millis(101));
+        assert_eq!(*a.status(), Status::Acknowledged);
+        a.observe(&event(1, 30, true), t + Duration::from_millis(102));
         assert_eq!(*a.status(), Status::Completed);
     }
 
