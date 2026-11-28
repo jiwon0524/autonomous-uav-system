@@ -55,6 +55,10 @@ html,body{margin:0;width:100%;height:100%;background:#141617;color:#f0f1ee;font:
       if (ready) return;
       ready = true;
       window.clearTimeout(readyTimer);
+      window.setTimeout(() => {
+        try { ws3d.viewer.camera.cancelFlight(); camera(0,-90,900); }
+        catch (_) { status.textContent='선택 위치로 이동 실패'; }
+      }, 0);
       if (radius > 0) {
         try {
           if (typeof ws3d === 'undefined' || !ws3d.viewer || !ws3d.viewer.entities || typeof Cesium === 'undefined') throw new Error('viewer unavailable');

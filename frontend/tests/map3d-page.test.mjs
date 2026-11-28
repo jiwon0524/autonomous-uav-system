@@ -26,7 +26,7 @@ test('3D page makes no success claim without SDK and uses supplied coordinates w
     const context={ window:{addEventListener(){},setTimeout:fn=>{timers.push(fn);return 1},clearTimeout(){}}, location:{protocol:'https:',hash:'#lon=127.1&lat=37.2&radius=100',reload(){}}, sessionStorage:storage({'firescene-vworld-key':'TEST-KEY'}), URLSearchParams, document:{getElementById:id=>elements[id],querySelectorAll:()=>buttons} };
     if (mockSdk) {
       context.vw={Map:class {setOption(v){calls.push(['options',v])} start(){calls.push(['start'])}},CameraPosition:class {constructor(pos,dir){this.pos=pos;this.dir=dir}},CoordZ:class {constructor(lon,lat,z){Object.assign(this,{lon,lat,z})}},Direction:class {constructor(heading,pitch,roll){Object.assign(this,{heading,pitch,roll})}}};
-      context.ws3d={viewer:{camera:{flyTo:arg=>calls.push(['flyTo',arg])},entities:{add:arg=>calls.push(['entity',arg])}}};
+      context.ws3d={viewer:{camera:{cancelFlight:()=>calls.push(['cancelFlight']),flyTo:arg=>calls.push(['flyTo',arg])},entities:{add:arg=>calls.push(['entity',arg])}}};
       context.Cesium={Cartesian3:{fromDegrees:(...v)=>v},Math:{toRadians:n=>n*Math.PI/180},HeightReference:{CLAMP_TO_GROUND:'ground'},Color:{fromCssColorString:value=>({value,withAlpha:alpha=>({value,alpha})})}};
     }
     vm.runInNewContext(scripts[1],context); return {elements,buttons,calls,context,timers};
@@ -44,6 +44,11 @@ test('3D page makes no success claim without SDK and uses supplied coordinates w
   assert.equal(result.calls[0][1].initPosition.pos.lon,127.1);
   assert.equal(result.calls[0][1].initPosition.pos.lat,37.2);
   result.context.vw.ws3dInitCallBack();
+  result.timers[1]();
+  assert.ok(result.calls.some(c=>c[0]==='cancelFlight'));
+  const initial=result.calls.find(c=>c[0]==='flyTo')[1];
+  assert.deepEqual(Array.from(initial.destination),[127.1,37.2,900]);
+  assert.equal(initial.orientation.pitch,-Math.PI/2);
   const entity=result.calls.find(c=>c[0]==='entity')[1];
   assert.equal(entity.ellipse.semiMajorAxis,100);
   assert.equal(entity.ellipse.semiMinorAxis,100);
