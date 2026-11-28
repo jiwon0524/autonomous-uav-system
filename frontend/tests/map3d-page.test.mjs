@@ -22,20 +22,35 @@ test('3D page makes no success claim without SDK and uses supplied coordinates w
   function run(mockSdk) {
     const elements = Object.fromEntries(['status','setup','key','save','clear'].map(id=>[id,{textContent:'',hidden:false,value:''}]));
     const buttons = ['north','south','east','west','top','reset'].map(view=>({dataset:{view},addEventListener:(_,fn)=>{buttons.find(b=>b.dataset.view===view).click=fn}}));
-    const calls=[];
-    const context={ window:{addEventListener(){}}, location:{protocol:'https:',hash:'#lon=127.1&lat=37.2&radius=100',reload(){}}, sessionStorage:storage({'firescene-vworld-key':'TEST-KEY'}), URLSearchParams, document:{getElementById:id=>elements[id],querySelectorAll:()=>buttons} };
+    const calls=[],timers=[];
+    const context={ window:{addEventListener(){},setTimeout:fn=>{timers.push(fn);return 1},clearTimeout(){}}, location:{protocol:'https:',hash:'#lon=127.1&lat=37.2&radius=100',reload(){}}, sessionStorage:storage({'firescene-vworld-key':'TEST-KEY'}), URLSearchParams, document:{getElementById:id=>elements[id],querySelectorAll:()=>buttons} };
     if (mockSdk) {
       context.vw={Map:class {setOption(v){calls.push(['options',v])} start(){calls.push(['start'])}},CameraPosition:class {constructor(pos,dir){this.pos=pos;this.dir=dir}},CoordZ:class {constructor(lon,lat,z){Object.assign(this,{lon,lat,z})}},Direction:class {constructor(heading,pitch,roll){Object.assign(this,{heading,pitch,roll})}}};
-      context.ws3d={viewer:{camera:{flyTo:arg=>calls.push(['flyTo',arg])}}};
-      context.Cesium={Cartesian3:{fromDegrees:(...v)=>v},Math:{toRadians:n=>n*Math.PI/180}};
+      context.ws3d={viewer:{camera:{flyTo:arg=>calls.push(['flyTo',arg])},entities:{add:arg=>calls.push(['entity',arg])}}};
+      context.Cesium={Cartesian3:{fromDegrees:(...v)=>v},Math:{toRadians:n=>n*Math.PI/180},HeightReference:{CLAMP_TO_GROUND:'ground'},Color:{fromCssColorString:value=>({value,withAlpha:alpha=>({value,alpha})})}};
     }
-    vm.runInNewContext(scripts[1],context); return {elements,buttons,calls};
+    vm.runInNewContext(scripts[1],context); return {elements,buttons,calls,context,timers};
   }
   assert.match(run(false).elements.status.textContent,/실패/);
+  const timedOut=run(true);
+  timedOut.timers[0]();
+  assert.match(timedOut.elements.status.textContent,/시간 초과/);
+  const failed=run(true);
+  failed.context.ws3d.viewer.entities.add=()=>{throw Error('failed')};
+  failed.context.vw.ws3dInitCallBack();
+  assert.match(failed.elements.status.textContent,/반경 표시 실패/);
   const result=run(true);
   assert.match(result.elements.status.textContent,/수신 여부는 확인 필요/);
   assert.equal(result.calls[0][1].initPosition.pos.lon,127.1);
   assert.equal(result.calls[0][1].initPosition.pos.lat,37.2);
+  result.context.vw.ws3dInitCallBack();
+  const entity=result.calls.find(c=>c[0]==='entity')[1];
+  assert.equal(entity.ellipse.semiMajorAxis,100);
+  assert.equal(entity.ellipse.semiMinorAxis,100);
+  assert.deepEqual(Array.from(entity.position),[127.1,37.2]);
+  assert.match(result.elements.status.textContent,/수신 여부 미확인/);
+  result.context.vw.ws3dInitCallBack();
+  assert.equal(result.calls.filter(c=>c[0]==='entity').length,1);
   result.buttons.find(b=>b.dataset.view==='top').click();
   assert.equal(result.calls.at(-1)[0],'flyTo');
   assert.equal(result.calls.at(-1)[1].orientation.pitch,-Math.PI/2);
