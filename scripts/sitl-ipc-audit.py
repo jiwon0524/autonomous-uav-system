@@ -59,6 +59,11 @@ def main():
         client.sendall(b'local')
         require(peer.recv(5) == b'local', 'local UNIX exchange')
         peer.close(); client.close(); listener.close()
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as receiver, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        receiver.bind(('127.0.0.1', 0))
+        receiver.settimeout(2)
+        sender.sendto(b'local', receiver.getsockname())
+        require(receiver.recv(5) == b'local', 'local loopback exchange')
     blocked(socket.AF_UNIX, os.environ['AUDIT_CANARY_PATH'])
     blocked(socket.AF_UNIX, '\0' + os.environ['AUDIT_CANARY_ABSTRACT'])
     blocked(socket.AF_INET, ('127.0.0.1', int(os.environ['AUDIT_CANARY_PORT'])))

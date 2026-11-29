@@ -18,7 +18,10 @@ def main():
         raise RuntimeError('audit script missing')
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--assets', help='candidate copied asset directory to inspect read-only inside the diagnostic service')
+    parser.add_argument('--service-audit', action='store_true', help='run the combined service audit without starting a simulator')
     args = parser.parse_args()
+    if args.service_audit and not args.assets:
+        raise RuntimeError('--service-audit requires --assets')
     assets = os.path.realpath(args.assets, strict=True) if args.assets else None
     if assets and (not os.path.isdir(assets) or ':' in assets or any(c.isspace() for c in assets)):
         raise RuntimeError('invalid asset directory for systemd bind')
@@ -61,6 +64,9 @@ def main():
             env = {'AUDIT_UID': str(os.getuid()), 'AUDIT_HOST_NETNS': host_net,
                    'AUDIT_CANARY_PATH': path, 'AUDIT_CANARY_ABSTRACT': abstract,
                    'AUDIT_CANARY_PORT': str(port)}
+            if args.service_audit:
+                options.append(f'BindReadOnlyPaths={project}/scripts/sitl-service-audit.py:/opt/firescene-sitl-service-audit.py')
+                env['FIRESCENE_HOST_NETNS'] = host_net
             if assets:
                 env['AUDIT_ASSETS'] = '/opt/firescene-assets'
             command = ['/usr/bin/sudo', '/usr/bin/systemd-run', '--wait', '--pipe', '--collect',
@@ -69,7 +75,7 @@ def main():
                 command.extend(['--property', option])
             for key, value in env.items():
                 command.extend(['--setenv', f'{key}={value}'])
-            command.extend(['/usr/bin/python3', '/opt/firescene-sitl-ipc-audit.py'])
+            command.extend(['/usr/bin/python3', '/opt/firescene-sitl-service-audit.py' if args.service_audit else '/opt/firescene-sitl-ipc-audit.py'])
             print('Starting a diagnostic-only transient system service; sudo may request authentication.', flush=True)
             return subprocess.call(command)
 

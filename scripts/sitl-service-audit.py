@@ -44,7 +44,7 @@ if 'UP' not in links[0].split('>', 1)[0].split('<', 1)[-1].split(','):
 for family in ('-4', '-6'):
     if run('ip', family, 'route', 'show', 'table', 'main'):
         fail(f'{family} main routing table is not empty')
-for family in (socket.AF_UNIX, getattr(socket, 'AF_PACKET', 17)):
+for family in (getattr(socket, 'AF_PACKET', 17),):
     try:
         sock = socket.socket(family, socket.SOCK_STREAM)
     except OSError as exc:
@@ -71,5 +71,11 @@ except OSError as exc:
         fail(f'cannot determine access to host device path: {exc}')
 else:
     fail('host PID 1 device directory is accessible')
-print(f'PASS: uid={os.getuid()} netns={own_net}, loopback only, no routes, no capabilities, no inherited sockets, AF_UNIX/AF_PACKET denied, common devices hidden')
+if os.environ.get('AUDIT_ASSETS') != '/opt/firescene-assets':
+    fail('copied asset mount is required for the local IPC audit')
+try:
+    subprocess.run(['/usr/bin/python3', '/opt/firescene-sitl-ipc-audit.py'], check=True)
+except (OSError, subprocess.CalledProcessError) as exc:
+    fail(f'local IPC or asset audit failed: {exc}')
+print(f'PASS: uid={os.getuid()} netns={own_net}, loopback only, no routes, no capabilities, no inherited sockets, AF_PACKET denied, common devices hidden')
 print('NOT VERIFIED: physical/bridge inventory, indirect file/FIFO/IPC relays, device cgroup policy, Gazebo compatibility and real aircraft isolation')
