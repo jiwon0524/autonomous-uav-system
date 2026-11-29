@@ -20,6 +20,7 @@ pub enum Status {
     Failed,
     Timeout,
     Cancelled,
+    OutcomeUnknown,
 }
 #[derive(Clone, Debug, Serialize)]
 pub struct View {

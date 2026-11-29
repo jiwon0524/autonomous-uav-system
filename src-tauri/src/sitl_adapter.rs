@@ -68,7 +68,11 @@ impl SitlAdapter {
         if matches!(self.status, Status::Pending | Status::Acknowledged)
             && (now < self.started || now >= self.deadline)
         {
-            self.status = Status::Timeout;
+            self.status = if self.status == Status::Acknowledged {
+                Status::OutcomeUnknown
+            } else {
+                Status::Timeout
+            };
         }
     }
     /// Correlation must be independently guaranteed by the future transport.
@@ -127,7 +131,11 @@ impl SitlAdapter {
     }
     pub(crate) fn revoke(&mut self) {
         if matches!(self.status, Status::Pending | Status::Acknowledged) {
-            self.status = Status::Cancelled;
+            self.status = if self.status == Status::Acknowledged {
+                Status::OutcomeUnknown
+            } else {
+                Status::Cancelled
+            };
         }
     }
 }
@@ -290,12 +298,12 @@ mod tests {
             value: ObservationValue::Airborne(false),
         };
         a.observe(&event, t + Duration::from_secs(1));
-        assert_eq!(*a.status(), Status::Timeout);
+        assert_eq!(*a.status(), Status::OutcomeUnknown);
         let mut b =
             SitlAdapter::new(SessionId(4), &request("LAND"), t, Duration::from_secs(1)).unwrap();
         b.ack(SessionId(4), 7, true, t + Duration::from_millis(1));
         b.revoke();
         b.observe(&event, t + Duration::from_secs(1));
-        assert_eq!(*b.status(), Status::Cancelled);
+        assert_eq!(*b.status(), Status::OutcomeUnknown);
     }
 }

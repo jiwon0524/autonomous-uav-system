@@ -189,4 +189,35 @@ mod tests {
         m.ack(s, v, 1, true, t + Duration::from_millis(1));
         assert_eq!(m.status(), Some(&Status::Pending));
     }
+    #[test]
+    fn acknowledged_command_remains_unknown_after_revocation_or_timeout_and_late_events() {
+        let t = Instant::now();
+        let v = target();
+        let session = SessionId(1);
+        let mut m = MockCommands::default();
+        m.begin(session, v).unwrap();
+        m.request(session, v, &req(1), t, Duration::from_secs(1))
+            .unwrap();
+        m.ack(session, v, 1, true, t + Duration::from_millis(1));
+        m.revoke();
+        assert_eq!(m.status(), Some(&Status::OutcomeUnknown));
+        m.ack(session, v, 1, false, t + Duration::from_millis(2));
+        let observation = Observation {
+            session,
+            received: t + Duration::from_millis(3),
+            value: ObservationValue::Armed(true),
+        };
+        m.observe(v, &observation, t + Duration::from_millis(4));
+        assert_eq!(m.status(), Some(&Status::OutcomeUnknown));
+
+        let next = SessionId(2);
+        m.begin(next, v).unwrap();
+        m.request(next, v, &req(1), t, Duration::from_secs(1))
+            .unwrap();
+        m.ack(next, v, 1, true, t + Duration::from_millis(1));
+        m.tick(t + Duration::from_secs(1));
+        assert_eq!(m.status(), Some(&Status::OutcomeUnknown));
+        m.ack(next, v, 1, true, t + Duration::from_secs(2));
+        assert_eq!(m.status(), Some(&Status::OutcomeUnknown));
+    }
 }
