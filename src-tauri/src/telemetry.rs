@@ -6,6 +6,7 @@ use std::{
 };
 const CAP: usize = 120;
 const INSPECTOR_CAP: usize = 64;
+const PARAM_CAP: usize = 4096;
 #[derive(Clone)]
 struct Entry {
     value: Option<f64>,
@@ -55,17 +56,42 @@ pub struct MessageView {
     component_id: u8,
     status: &'static str,
 }
+#[derive(Clone)]
+struct ParameterEntry {
+    bits: u32,
+    kind: u8,
+    index: u16,
+    total: u16,
+    at: Instant,
+    timestamp_ms: u64,
+    system_id: u32,
+    component_id: u8,
+}
+#[derive(Clone, Serialize)]
+pub struct ParameterView {
+    name: String,
+    bits: u32,
+    kind: u8,
+    index: u16,
+    total: u16,
+    timestamp_ms: u64,
+    system_id: u32,
+    component_id: u8,
+    status: &'static str,
+}
 #[derive(Clone, Default, Serialize)]
 pub struct View {
     pub fields: BTreeMap<String, Field>,
     pub graphs: BTreeMap<String, Vec<Point>>,
     pub inspector: Vec<MessageView>,
+    pub parameters: Vec<ParameterView>,
 }
 #[derive(Clone, Default)]
 pub struct Store {
     fields: BTreeMap<String, Entry>,
     graphs: BTreeMap<String, VecDeque<Point>>,
     messages: BTreeMap<u32, MessageEntry>,
+    parameters: BTreeMap<String, ParameterEntry>,
 }
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -105,11 +131,31 @@ impl Store {
             fields: self.field_views(),
             graphs: BTreeMap::new(),
             inspector: Vec::new(),
+            parameters: Vec::new(),
         }
     }
     pub fn view(&self) -> View {
         View {
             fields: self.field_views(),
+            parameters: self
+                .parameters
+                .iter()
+                .map(|(name, e)| ParameterView {
+                    name: name.clone(),
+                    bits: e.bits,
+                    kind: e.kind,
+                    index: e.index,
+                    total: e.total,
+                    timestamp_ms: e.timestamp_ms,
+                    system_id: e.system_id,
+                    component_id: e.component_id,
+                    status: if e.at.elapsed() > std::time::Duration::from_secs(30) {
+                        "STALE"
+                    } else {
+                        "LIVE"
+                    },
+                })
+                .collect(),
             inspector: self
                 .messages
                 .iter()
@@ -251,6 +297,114 @@ impl Store {
             entry.timestamp_ms = now_ms();
         }
         match msg {
+            MavMessage::AUTOPILOT_VERSION(m) => {
+                let v = m.flight_sw_version;
+                self.text(
+                    "firmware_version",
+                    Some(if v == 0 {
+                        "미제공".into()
+                    } else {
+                        format!(
+                            "{}.{}.{} · type {}",
+                            v >> 24,
+                            (v >> 16) & 255,
+                            (v >> 8) & 255,
+                            v & 255
+                        )
+                    }),
+                    "AUTOPILOT_VERSION",
+                    30000,
+                    sys,
+                    comp,
+                );
+                self.text(
+                    "hardware_version",
+                    Some(format!(
+                        "0x{:08X} · vendor {:04X} product {:04X}",
+                        m.board_version, m.vendor_id, m.product_id
+                    )),
+                    "AUTOPILOT_VERSION",
+                    30000,
+                    sys,
+                    comp,
+                );
+                self.text(
+                    "capabilities",
+                    Some(format!("0x{:016X}", m.capabilities.bits())),
+                    "AUTOPILOT_VERSION",
+                    30000,
+                    sys,
+                    comp,
+                );
+                self.text(
+                    "vehicle_uid",
+                    Some(if m.uid == 0 {
+                        "미제공".into()
+                    } else {
+                        format!("{:016X}", m.uid)
+                    }),
+                    "AUTOPILOT_VERSION",
+                    30000,
+                    sys,
+                    comp,
+                );
+            }
+            MavMessage::PARAM_VALUE(m) => {
+                if let Ok(name) = m.param_id.to_str() {
+                    if !name.is_empty()
+                        && name.len() <= 16
+                        && name.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+                        && (self.parameters.contains_key(name) || self.parameters.len() < PARAM_CAP)
+                    {
+                        self.parameters.insert(
+                            name.to_owned(),
+                            ParameterEntry {
+                                bits: m.param_value.to_bits(),
+                                kind: m.param_type as u8,
+                                index: m.param_index,
+                                total: m.param_count,
+                                at: Instant::now(),
+                                timestamp_ms: now_ms(),
+                                system_id: sys,
+                                component_id: comp,
+                            },
+                        );
+                    }
+                }
+            }
+            MavMessage::RC_CHANNELS(m) => {
+                let channels = [
+                    m.chan1_raw,
+                    m.chan2_raw,
+                    m.chan3_raw,
+                    m.chan4_raw,
+                    m.chan5_raw,
+                    m.chan6_raw,
+                    m.chan7_raw,
+                    m.chan8_raw,
+                    m.chan9_raw,
+                    m.chan10_raw,
+                    m.chan11_raw,
+                    m.chan12_raw,
+                    m.chan13_raw,
+                    m.chan14_raw,
+                    m.chan15_raw,
+                    m.chan16_raw,
+                    m.chan17_raw,
+                    m.chan18_raw,
+                ];
+                for (i, v) in channels.iter().enumerate() {
+                    self.put(
+                        &format!("rc_channel_{}", i + 1),
+                        (i < m.chancount as usize && *v != u16::MAX).then_some(*v as f64),
+                        "µs",
+                        "RC_CHANNELS",
+                        3000,
+                        sys,
+                        comp,
+                    );
+                }
+            }
             MavMessage::HEARTBEAT(h) => {
                 let armed = if h.base_mode.bits() & 128 != 0 {
                     "ARMED"
@@ -714,6 +868,51 @@ mod tests {
         store.messages.get_mut(&0).unwrap().at = Instant::now() - std::time::Duration::from_secs(6);
         assert_eq!(store.view().inspector[0].status, "STALE");
         assert!(Store::default().view().inspector.is_empty());
+    }
+    #[test]
+    fn version_parameters_and_radio_are_passive_session_values() {
+        let mut store = Store::default();
+        store.consume(&raw(MavMessage::AUTOPILOT_VERSION(
+            AUTOPILOT_VERSION_DATA {
+                flight_sw_version: 0x01100000,
+                board_version: 0x1234,
+                capabilities: MavProtocolCapability::MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_BYTEWISE,
+                ..AUTOPILOT_VERSION_DATA::DEFAULT
+            },
+        )));
+        store.consume(&raw(MavMessage::PARAM_VALUE(PARAM_VALUE_DATA {
+            param_id: "TEST_P".into(),
+            param_value: f32::from_bits(42),
+            param_type: MavParamType::MAV_PARAM_TYPE_INT32,
+            param_count: 10,
+            param_index: 2,
+            ..PARAM_VALUE_DATA::DEFAULT
+        })));
+        store.consume(&raw(MavMessage::PARAM_VALUE(PARAM_VALUE_DATA {
+            param_id: "TEST_P".into(),
+            param_value: f32::from_bits(43),
+            param_type: MavParamType::MAV_PARAM_TYPE_INT32,
+            param_count: 10,
+            param_index: 2,
+            ..PARAM_VALUE_DATA::DEFAULT
+        })));
+        store.consume(&raw(MavMessage::RC_CHANNELS(RC_CHANNELS_DATA {
+            chancount: 2,
+            chan1_raw: 1500,
+            chan2_raw: u16::MAX,
+            ..RC_CHANNELS_DATA::DEFAULT
+        })));
+        let v = store.view();
+        assert_eq!(
+            v.fields["firmware_version"].text.as_deref(),
+            Some("1.16.0 · type 0")
+        );
+        assert_eq!(v.parameters.len(), 1);
+        assert_eq!(v.parameters[0].bits, 43);
+        assert_eq!(v.parameters[0].total, 10);
+        assert_eq!(v.fields["rc_channel_1"].value, Some(1500.0));
+        assert_eq!(v.fields["rc_channel_2"].value, None);
+        assert!(Store::default().view().parameters.is_empty());
     }
     #[test]
     fn servo_outputs_are_raw_bounded_by_port_and_expire() {

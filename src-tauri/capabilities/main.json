@@ -11,7 +11,7 @@
     "allow-camera-connect", "allow-camera-disconnect", "allow-camera-status", "allow-camera-take-frame",
     "allow-companion-connect", "allow-companion-disconnect", "allow-companion-status",
     "allow-connect-forwarded", "allow-list-serial-ports", "allow-connect-serial", "allow-auto-connect-serial", "allow-set-auto-device",
-    "allow-connect-simulation", "allow-disconnect-serial", "allow-connection-status", "allow-connection-summary", "allow-acknowledge-alert",
+    "allow-connect-simulation", "allow-disconnect-serial", "allow-connection-status", "allow-export-parameters", "allow-connection-summary", "allow-acknowledge-alert",
     "allow-simulation-available", "allow-replay-guard-required", "allow-map3d-available", "allow-map3d-is-open", "allow-open-map3d", "allow-close-map3d",
     "core:event:allow-listen", "core:event:allow-unlisten", "core:window:allow-is-fullscreen", "core:window:allow-set-fullscreen"
   ]

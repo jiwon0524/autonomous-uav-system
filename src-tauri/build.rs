@@ -51,6 +51,7 @@ fn main() {
             "connect_simulation",
             "disconnect_serial",
             "connection_status",
+            "export_parameters",
             "connection_summary",
             "acknowledge_alert",
             "simulation_available",

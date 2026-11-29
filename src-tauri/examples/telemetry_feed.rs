@@ -147,6 +147,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             }),
         ];
         if scenario == "instruments" {
+            messages.push(MavMessage::AUTOPILOT_VERSION(AUTOPILOT_VERSION_DATA {flight_sw_version:0x01100000, capabilities:MavProtocolCapability::MAV_PROTOCOL_CAPABILITY_PARAM_ENCODE_BYTEWISE, ..AUTOPILOT_VERSION_DATA::DEFAULT}));
+            messages.push(MavMessage::PARAM_VALUE(PARAM_VALUE_DATA {param_id:"TEST_GAIN".into(),param_value:1.5,param_type:MavParamType::MAV_PARAM_TYPE_REAL32,param_count:10,param_index:0,..PARAM_VALUE_DATA::DEFAULT}));
+            messages.push(MavMessage::RC_CHANNELS(RC_CHANNELS_DATA {chancount:1,chan1_raw:1500,..RC_CHANNELS_DATA::DEFAULT}));
             messages.push(MavMessage::SERVO_OUTPUT_RAW(SERVO_OUTPUT_RAW_DATA { port: 0, servo1_raw: 1200, servo2_raw: 0, ..SERVO_OUTPUT_RAW_DATA::DEFAULT }));
         }
         if scenario != "stale-attitude" || t < 8.0 {

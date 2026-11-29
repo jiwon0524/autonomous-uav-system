@@ -1073,6 +1073,28 @@ pub fn connection_status(manager: tauri::State<'_, Manager>) -> Snapshot {
 }
 
 #[tauri::command]
+pub async fn export_parameters(app: tauri::AppHandle, manager: tauri::State<'_, Manager>, session:u64) -> Result<String,String> {
+    use tauri::Manager as _;
+    let state=manager.snapshot();
+    if !matches!(state.phase,Phase::Connected) || session==0 || state.safety.session!=session || state.vehicle.is_none() || state.telemetry.parameters.is_empty() { return Err("현재 연결 세션의 파라미터가 없습니다".into()); }
+    let dir=app.path().app_data_dir().map_err(|_|"내보내기 경로 오류")?.join("parameter-exports");
+    let data=serde_json::json!({"schema":1,"source":state.source,"session":session,"vehicle":state.vehicle,"complete":false,"parameters":state.telemetry.parameters});
+    tauri::async_runtime::spawn_blocking(move || export_parameters_file(&dir,&data)).await.map_err(|_|"내보내기 작업 실패")?
+}
+fn export_parameters_file(dir:&std::path::Path,data:&serde_json::Value)->Result<String,String> {
+    use std::io::Write;
+    std::fs::create_dir_all(dir).map_err(|_|"내보내기 폴더 생성 실패")?;
+    let stamp=SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_nanos();
+    let path=dir.join(format!("parameters-{stamp}.json"));
+    let mut options=std::fs::OpenOptions::new(); options.write(true).create_new(true);
+    #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;options.mode(0o600);}
+    let mut out=options.open(&path).map_err(|_|"내보내기 파일 생성 실패")?;
+    let bytes=serde_json::to_vec_pretty(data).map_err(|_|"내보내기 데이터 오류")?;
+    if out.write_all(&bytes).and_then(|_|out.sync_all()).is_err(){let _=std::fs::remove_file(&path);return Err("내보내기 저장 실패".into());}
+    Ok(path.to_string_lossy().into_owned())
+}
+
+#[tauri::command]
 pub fn simulation_available() -> bool {
     cfg!(feature = "simulation")
 }
