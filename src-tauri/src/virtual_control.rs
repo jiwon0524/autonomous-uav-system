@@ -647,6 +647,86 @@ mod journal_tests {
         }
     }
     #[test]
+    fn watchdog_revokes_acknowledged_mock_session_without_accepting_late_ack() {
+        use crate::flight_command::{Request, Status};
+        use crate::mock_commands::Target;
+        use crate::sitl_contract::SessionId;
+        let manager = VirtualManager::default();
+        manager
+            .journal
+            .set(Journal::new(16, |_| Ok(())))
+            .ok()
+            .unwrap();
+        let connection = crate::connection::Manager::default();
+        let ticket = connection.claim_virtual().unwrap();
+        let now = Instant::now();
+        let target = Target {
+            system: 42,
+            component: 1,
+        };
+        {
+            let mut runtime = manager.inner.lock().unwrap();
+            let session = runtime.model.start();
+            assert!(runtime.model.acquire(session));
+            assert!(runtime
+                .model
+                .input_ordered(session, 0, Axes::default(), now));
+            runtime.ticket = Some(ticket);
+            runtime
+                .mock_commands
+                .begin(SessionId(ticket), target)
+                .unwrap();
+            runtime
+                .mock_commands
+                .request(
+                    SessionId(ticket),
+                    target,
+                    &Request {
+                        id: 1,
+                        kind: "ARM".into(),
+                        mode: None,
+                    },
+                    now,
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+            runtime.mock_commands.ack(
+                SessionId(ticket),
+                target,
+                1,
+                true,
+                now + Duration::from_millis(1),
+            );
+            assert_eq!(runtime.mock_commands.status(), Some(&Status::Acknowledged));
+        }
+        manager.focus_lost.store(true, Ordering::SeqCst);
+        watchdog_tick(&manager, &connection);
+        let mut runtime = manager.inner.lock().unwrap();
+        assert!(runtime.ticket.is_none());
+        assert_eq!(runtime.model.authority(), Authority::Offline);
+        assert_eq!(
+            runtime.mock_commands.status(),
+            Some(&Status::OutcomeUnknown)
+        );
+        runtime.mock_commands.ack(
+            SessionId(ticket),
+            target,
+            1,
+            false,
+            now + Duration::from_millis(2),
+        );
+        assert_eq!(
+            runtime.mock_commands.status(),
+            Some(&Status::OutcomeUnknown)
+        );
+        drop(runtime);
+        assert!(!connection.release_virtual(ticket));
+        let next = connection.claim_virtual().unwrap();
+        assert!(next > ticket);
+        assert!(connection.release_virtual(next));
+    }
+
+    #[test]
     fn watchdog_releases_active_session_while_writer_is_stalled() {
         let (entered_tx, entered_rx) = mpsc::channel();
         let (unblock_tx, unblock_rx) = mpsc::channel::<()>();
@@ -859,6 +939,7 @@ struct Runtime {
     simulated_connection: bool,
     simulated_fault: bool,
     commands: crate::flight_command::Manager,
+    mock_commands: crate::mock_commands::MockCommands,
 }
 impl Default for Runtime {
     fn default() -> Self {
@@ -872,6 +953,7 @@ impl Default for Runtime {
             simulated_connection: false,
             simulated_fault: false,
             commands: crate::flight_command::Manager::default(),
+            mock_commands: crate::mock_commands::MockCommands::default(),
         }
     }
 }
@@ -896,6 +978,7 @@ impl Runtime {
         let ticket = self.ticket?;
         self.model.stop();
         self.commands.neutralize();
+        self.mock_commands.revoke();
         if !connection.release_virtual(ticket) {
             return None;
         }
@@ -1043,6 +1126,7 @@ fn watchdog_tick(manager: &VirtualManager, connection: &crate::connection::Manag
     if runtime.ticket.is_none() {
         return;
     }
+    runtime.mock_commands.tick(Instant::now());
     // Never synchronously query the GUI thread here: a hung webview must
     // not prevent lease expiry. Window events provide an early signal.
     let reason = if manager.journal.get().is_none_or(|j| !j.healthy()) {
@@ -1127,6 +1211,24 @@ pub fn virtual_start(
         runtime.ticket = None;
         connection.release_virtual(ticket);
         return Err(err);
+    }
+    // Bound only after the existing authority, safety and journal gates succeed.
+    // This session is a synthetic target, never a live PX4 identity.
+    if runtime
+        .mock_commands
+        .begin(
+            crate::sitl_contract::SessionId(ticket),
+            crate::mock_commands::Target {
+                system: 42,
+                component: 1,
+            },
+        )
+        .is_err()
+    {
+        runtime.model.stop();
+        runtime.ticket = None;
+        connection.release_virtual(ticket);
+        return Err("모의 명령 세션 시작 실패".into());
     }
     Ok(runtime.view())
 }

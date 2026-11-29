@@ -9,24 +9,23 @@ use crate::{
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct Target {
-    system: u8,
-    component: u8,
+pub(crate) struct Target {
+    pub(crate) system: u8,
+    pub(crate) component: u8,
 }
 
 #[derive(Default)]
-struct MockCommands {
+pub(crate) struct MockCommands {
     session: Option<SessionId>,
     target: Option<Target>,
     highest_session: u64,
     highest_request: u64,
     active: Option<SitlAdapter>,
-    granted: bool,
 }
 
 impl MockCommands {
-    // Offline test labels only. A real SITL authority gate does not exist here.
-    fn begin(&mut self, session: SessionId, target: Target) -> Result<(), &'static str> {
+    // Session binding only. Authority belongs to the caller holding the runtime lock.
+    pub(crate) fn begin(&mut self, session: SessionId, target: Target) -> Result<(), &'static str> {
         if session.0 <= self.highest_session || target.system == 0 || target.component == 0 {
             return Err("invalid or stale session/target");
         }
@@ -36,10 +35,9 @@ impl MockCommands {
         self.highest_session = session.0;
         self.highest_request = 0;
         self.active = None;
-        self.granted = true;
         Ok(())
     }
-    fn request(
+    pub(crate) fn request(
         &mut self,
         session: SessionId,
         target: Target,
@@ -47,7 +45,7 @@ impl MockCommands {
         now: Instant,
         timeout: Duration,
     ) -> Result<(), &'static str> {
-        if !self.granted || self.session != Some(session) || self.target != Some(target) {
+        if self.session != Some(session) || self.target != Some(target) {
             return Err("no matching mock authority");
         }
         if request.id <= self.highest_request {
@@ -65,34 +63,40 @@ impl MockCommands {
         self.active = Some(command);
         Ok(())
     }
-    fn ack(&mut self, session: SessionId, target: Target, id: u64, accepted: bool, now: Instant) {
-        if self.granted && self.session == Some(session) && self.target == Some(target) {
+    pub(crate) fn ack(
+        &mut self,
+        session: SessionId,
+        target: Target,
+        id: u64,
+        accepted: bool,
+        now: Instant,
+    ) {
+        if self.session == Some(session) && self.target == Some(target) {
             if let Some(command) = &mut self.active {
                 command.ack(session, id, accepted, now);
             }
         }
     }
-    fn observe(&mut self, target: Target, value: &Observation, now: Instant) {
-        if self.granted && self.session == Some(value.session) && self.target == Some(target) {
+    pub(crate) fn observe(&mut self, target: Target, value: &Observation, now: Instant) {
+        if self.session == Some(value.session) && self.target == Some(target) {
             if let Some(command) = &mut self.active {
                 command.observe(value, now);
             }
         }
     }
-    fn tick(&mut self, now: Instant) {
+    pub(crate) fn tick(&mut self, now: Instant) {
         if let Some(c) = &mut self.active {
             c.tick(now);
         }
     }
-    fn revoke(&mut self) {
-        self.granted = false;
+    pub(crate) fn revoke(&mut self) {
         if let Some(c) = &mut self.active {
             c.revoke();
         }
         self.session = None;
         self.target = None;
     }
-    fn status(&self) -> Option<&Status> {
+    pub(crate) fn status(&self) -> Option<&Status> {
         self.active.as_ref().map(SitlAdapter::status)
     }
 }
