@@ -11,7 +11,7 @@ test('maintenance does not claim motor status or enable real motor testing', asy
   try {
     const result = await build({entryPoints:['src/Maintenance.tsx'],bundle:true,write:false,platform:'node',format:'esm',external:['react','react/jsx-runtime']});
     const path=`${dir}/maintenance.mjs`; await writeFile(path,result.outputFiles[0].text);
-    const {Maintenance,sameSession}=await import(pathToFileURL(`${process.cwd()}/${path}`));
+    const {Maintenance,sameSession,currentVehicleField,activeOutputFields}=await import(pathToFileURL(`${process.cwd()}/${path}`));
     const connection={phase:'DISCONNECTED',source:'OFFLINE',port:null,error:null,last_heartbeat_ms:null,vehicle:null};
     const html=renderToStaticMarkup(React.createElement(Maintenance,{connection}));
     for (const text of ['OFFLINE','모터별 진단','상태 확인 불가','실제 모터 시험 잠김']) {
@@ -24,5 +24,16 @@ test('maintenance does not claim motor status or enable real motor testing', asy
     assert.equal(sameSession(live,8),false);
     assert.equal(sameSession({...live,session_id:undefined},9),false);
     assert.equal(sameSession({...live,phase:'CONNECTION_LOST'},9),false);
+    const vehicle={...live,vehicle:{system_id:42,component_id:1}};
+    const field={status:'LIVE',value:0,text:null,system_id:42,component_id:1,timestamp_ms:10000};
+    assert.equal(currentVehicleField(field,vehicle,12000,2000),true);
+    assert.equal(currentVehicleField(field,vehicle,12001,2000),false);
+    assert.equal(currentVehicleField(field,vehicle,9999,2000),false);
+    assert.equal(currentVehicleField({...field,system_id:43},vehicle,10000,2000),false);
+    assert.equal(currentVehicleField({...field,component_id:2},vehicle,10000,2000),false);
+    assert.equal(currentVehicleField({...field,status:'STALE'},vehicle,10000,2000),false);
+    assert.deepEqual(activeOutputFields({servo_output_0_1:field},vehicle,10000),[{label:'포트 0 채널 1',value:0}]);
+    assert.deepEqual(activeOutputFields({servo_output_0_1:field},vehicle,12001),[]);
+
   } finally { await rm(dir,{recursive:true,force:true}); }
 });
