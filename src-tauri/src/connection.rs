@@ -1505,8 +1505,10 @@ mod tests {
             thread::sleep(Duration::from_millis(20));
         }
         assert!(manager.snapshot().telemetry.fields.contains_key("roll"));
+        assert!(manager.snapshot().telemetry.inspector.iter().any(|m| m.name == "ATTITUDE"));
         manager.disconnect();
         assert!(manager.snapshot().telemetry.fields.is_empty());
+        assert!(manager.snapshot().telemetry.inspector.is_empty());
         // Reserve the old endpoint so the new session necessarily uses another port.
         let old_sink = std::net::UdpSocket::bind(&old_target).unwrap();
         manager.udp_at("127.0.0.1:0", "QGC_FORWARD").unwrap();
@@ -1517,6 +1519,7 @@ mod tests {
         sender.send_to(&attitude(43, 0.8), &new_target).unwrap();
         thread::sleep(Duration::from_millis(200));
         assert!(!manager.snapshot().telemetry.fields.contains_key("roll"));
+        assert!(!manager.snapshot().telemetry.inspector.iter().any(|m| m.name == "ATTITUDE"));
         sender.send_to(&attitude(42, 0.0), &new_target).unwrap();
         let deadline = Instant::now() + Duration::from_secs(2);
         while !manager.snapshot().telemetry.fields.contains_key("roll") && Instant::now() < deadline

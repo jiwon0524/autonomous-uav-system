@@ -5,6 +5,7 @@ use std::{
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 const CAP: usize = 120;
+const INSPECTOR_CAP: usize = 64;
 #[derive(Clone)]
 struct Entry {
     value: Option<f64>,
@@ -33,15 +34,38 @@ pub struct Point {
     pub timestamp_ms: u64,
     pub value: Option<f64>,
 }
+#[derive(Clone)]
+struct MessageEntry {
+    name: &'static str,
+    count: u64,
+    at: Instant,
+    timestamp_ms: u64,
+    interval_ms: Option<u64>,
+    system_id: u32,
+    component_id: u8,
+}
+#[derive(Clone, Serialize)]
+pub struct MessageView {
+    id: u32,
+    pub(crate) name: &'static str,
+    count: u64,
+    timestamp_ms: u64,
+    interval_ms: Option<u64>,
+    system_id: u32,
+    component_id: u8,
+    status: &'static str,
+}
 #[derive(Clone, Default, Serialize)]
 pub struct View {
     pub fields: BTreeMap<String, Field>,
     pub graphs: BTreeMap<String, Vec<Point>>,
+    pub inspector: Vec<MessageView>,
 }
 #[derive(Clone, Default)]
 pub struct Store {
     fields: BTreeMap<String, Entry>,
     graphs: BTreeMap<String, VecDeque<Point>>,
+    messages: BTreeMap<u32, MessageEntry>,
 }
 fn now_ms() -> u64 {
     SystemTime::now()
@@ -80,11 +104,30 @@ impl Store {
         View {
             fields: self.field_views(),
             graphs: BTreeMap::new(),
+            inspector: Vec::new(),
         }
     }
     pub fn view(&self) -> View {
         View {
             fields: self.field_views(),
+            inspector: self
+                .messages
+                .iter()
+                .map(|(&id, e)| MessageView {
+                    id,
+                    name: e.name,
+                    count: e.count,
+                    timestamp_ms: e.timestamp_ms,
+                    interval_ms: e.interval_ms,
+                    system_id: e.system_id,
+                    component_id: e.component_id,
+                    status: if e.at.elapsed() > std::time::Duration::from_secs(5) {
+                        "STALE"
+                    } else {
+                        "LIVE"
+                    },
+                })
+                .collect(),
             graphs: self
                 .graphs
                 .iter()
@@ -186,6 +229,27 @@ impl Store {
         let Ok(msg) = MavMessage::parse(raw.version(), raw.message_id(), raw.payload()) else {
             return;
         };
+        let id = raw.message_id();
+        if self.messages.contains_key(&id) || self.messages.len() < INSPECTOR_CAP {
+            let now = Instant::now();
+            let entry = self.messages.entry(id).or_insert_with(|| MessageEntry {
+                name: msg.message_name(),
+                count: 0,
+                at: now,
+                timestamp_ms: now_ms(),
+                interval_ms: None,
+                system_id: sys,
+                component_id: comp,
+            });
+            entry.interval_ms = (entry.count > 0).then(|| {
+                now.duration_since(entry.at)
+                    .as_millis()
+                    .min(u64::MAX as u128) as u64
+            });
+            entry.count = entry.count.saturating_add(1);
+            entry.at = now;
+            entry.timestamp_ms = now_ms();
+        }
         match msg {
             MavMessage::HEARTBEAT(h) => {
                 let armed = if h.base_mode.bits() & 128 != 0 {
@@ -238,11 +302,26 @@ impl Store {
             }
             // Output channels are raw reported PWM values, not motor RPM or a verified mapping.
             MavMessage::SERVO_OUTPUT_RAW(m) if m.port <= 1 => {
-                let values = [m.servo1_raw, m.servo2_raw, m.servo3_raw, m.servo4_raw,
-                    m.servo5_raw, m.servo6_raw, m.servo7_raw, m.servo8_raw];
+                let values = [
+                    m.servo1_raw,
+                    m.servo2_raw,
+                    m.servo3_raw,
+                    m.servo4_raw,
+                    m.servo5_raw,
+                    m.servo6_raw,
+                    m.servo7_raw,
+                    m.servo8_raw,
+                ];
                 for (i, value) in values.into_iter().enumerate() {
-                    self.put(&format!("servo_output_{}_{}", m.port, i + 1),
-                        Some(value as f64), "µs", "SERVO_OUTPUT_RAW", 2000, sys, comp);
+                    self.put(
+                        &format!("servo_output_{}_{}", m.port, i + 1),
+                        Some(value as f64),
+                        "µs",
+                        "SERVO_OUTPUT_RAW",
+                        2000,
+                        sys,
+                        comp,
+                    );
                 }
             }
             MavMessage::SYS_STATUS(m) => {
@@ -620,20 +699,43 @@ mod tests {
             .unwrap()
     }
     #[test]
+    fn inspector_counts_and_expires_with_store_lifetime() {
+        let mut store = Store::default();
+        let heartbeat = raw(MavMessage::HEARTBEAT(HEARTBEAT_DATA::DEFAULT));
+        store.consume(&heartbeat);
+        store.consume(&heartbeat);
+        let view = store.view();
+        let row = &view.inspector[0];
+        assert_eq!(
+            (row.id, row.name, row.count, row.system_id, row.component_id),
+            (0, "HEARTBEAT", 2, 42, 1)
+        );
+        assert!(row.interval_ms.is_some());
+        store.messages.get_mut(&0).unwrap().at = Instant::now() - std::time::Duration::from_secs(6);
+        assert_eq!(store.view().inspector[0].status, "STALE");
+        assert!(Store::default().view().inspector.is_empty());
+    }
+    #[test]
     fn servo_outputs_are_raw_bounded_by_port_and_expire() {
         let mut s = Store::default();
         s.consume(&raw(MavMessage::SERVO_OUTPUT_RAW(SERVO_OUTPUT_RAW_DATA {
-            port: 0, servo1_raw: 1234, servo2_raw: 0, ..SERVO_OUTPUT_RAW_DATA::DEFAULT
+            port: 0,
+            servo1_raw: 1234,
+            servo2_raw: 0,
+            ..SERVO_OUTPUT_RAW_DATA::DEFAULT
         })));
         let v = s.view();
         assert_eq!(v.fields["servo_output_0_1"].value, Some(1234.0));
         assert_eq!(v.fields["servo_output_0_2"].value, Some(0.0));
         assert_eq!(v.fields["servo_output_0_1"].unit, "µs");
         assert_eq!(v.fields["servo_output_0_1"].source, "SERVO_OUTPUT_RAW");
-        s.fields.get_mut("servo_output_0_1").unwrap().at = Instant::now() - std::time::Duration::from_secs(3);
+        s.fields.get_mut("servo_output_0_1").unwrap().at =
+            Instant::now() - std::time::Duration::from_secs(3);
         assert_eq!(s.view().fields["servo_output_0_1"].status, "STALE");
         s.consume(&raw(MavMessage::SERVO_OUTPUT_RAW(SERVO_OUTPUT_RAW_DATA {
-            port: 2, servo1_raw: 2000, ..SERVO_OUTPUT_RAW_DATA::DEFAULT
+            port: 2,
+            servo1_raw: 2000,
+            ..SERVO_OUTPUT_RAW_DATA::DEFAULT
         })));
         assert!(!s.view().fields.contains_key("servo_output_2_1"));
     }

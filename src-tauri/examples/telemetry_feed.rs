@@ -146,6 +146,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 ..GPS_RAW_INT_DATA::DEFAULT
             }),
         ];
+        if scenario == "instruments" {
+            messages.push(MavMessage::SERVO_OUTPUT_RAW(SERVO_OUTPUT_RAW_DATA { port: 0, servo1_raw: 1200, servo2_raw: 0, ..SERVO_OUTPUT_RAW_DATA::DEFAULT }));
+        }
         if scenario != "stale-attitude" || t < 8.0 {
             messages.push(MavMessage::ATTITUDE(ATTITUDE_DATA {
                 roll: if scenario == "invalid" && t > 5.0 {
