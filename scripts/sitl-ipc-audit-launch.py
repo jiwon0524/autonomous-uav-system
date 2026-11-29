@@ -1,5 +1,6 @@
 #!/usr/bin/python3
 """Create harmless host canaries and run one diagnostic transient service."""
+import argparse
 import os
 import secrets
 import socket
@@ -15,6 +16,12 @@ def main():
     audit = os.path.join(project, 'scripts', 'sitl-ipc-audit.py')
     if not os.path.isfile(audit):
         raise RuntimeError('audit script missing')
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--assets', help='candidate copied asset directory to inspect read-only inside the diagnostic service')
+    args = parser.parse_args()
+    assets = os.path.realpath(args.assets, strict=True) if args.assets else None
+    if assets and (not os.path.isdir(assets) or ':' in assets or any(c.isspace() for c in assets)):
+        raise RuntimeError('invalid asset directory for systemd bind')
     host_net = os.readlink('/proc/self/ns/net')
     with tempfile.TemporaryDirectory(prefix='firescene-host-canary-', dir='/tmp') as directory:
         path = os.path.join(directory, 'host.sock')
@@ -48,9 +55,14 @@ def main():
                 f'BindReadOnlyPaths={audit}:/opt/firescene-sitl-ipc-audit.py',
                 'WorkingDirectory=/tmp',
             ]
+            if assets:
+                options.extend([f'BindReadOnlyPaths={assets}:/opt/firescene-assets',
+                    f'BindReadOnlyPaths={project}/scripts/sitl-bind-audit.py:/opt/firescene-bind-audit.py'])
             env = {'AUDIT_UID': str(os.getuid()), 'AUDIT_HOST_NETNS': host_net,
                    'AUDIT_CANARY_PATH': path, 'AUDIT_CANARY_ABSTRACT': abstract,
                    'AUDIT_CANARY_PORT': str(port)}
+            if assets:
+                env['AUDIT_ASSETS'] = '/opt/firescene-assets'
             command = ['/usr/bin/sudo', '/usr/bin/systemd-run', '--wait', '--pipe', '--collect',
                        f'--uid={os.getuid()}']
             for option in options:

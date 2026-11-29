@@ -69,6 +69,9 @@ def main():
     else:
         sock.close()
         raise RuntimeError('AF_PACKET allowed')
+    if 'AUDIT_ASSETS' in os.environ:
+        require(os.environ['AUDIT_ASSETS'] == '/opt/firescene-assets', 'unexpected asset mount')
+        subprocess.run(['/usr/bin/python3', '/opt/firescene-bind-audit.py', os.environ['AUDIT_ASSETS']], check=True)
     print('PASS: local Unix exchange; selected host pathname, abstract and TCP canaries blocked')
     print('PASS: selected namespace, UID, capability, device path, descriptor and route checks')
     print('NOT VERIFIED: exhaustive host IPC, bind mounts, FIFO/file relays, alternate devices, cgroup enforcement, PX4 or Gazebo')
