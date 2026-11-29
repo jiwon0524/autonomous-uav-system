@@ -515,9 +515,10 @@ try:
   sys.exit(any(x['status']=='FAIL' for x in results))
  if args.release_ipc_only:
   def release_ipc():
-   outcome=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];Promise.all(['virtual_start','virtual_input','virtual_fault','virtual_status','virtual_stop','virtual_lock','virtual_replay_start','virtual_replay_stop'].map(name=>window.__TAURI_INTERNALS__.invoke(name,{ticket:1,sequence:1,axes:{forward:1,right:0,up:0,yaw:0},fault:'battery_low'}).then(()=>({name,ok:true})).catch(e=>({name,ok:false,error:String(e)})))).then(done)",'args':[]})
-   assert len(outcome)==8 and all(not item['ok'] and 'not found' in item['error'] for item in outcome),outcome
+   outcome=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];Promise.all(['virtual_start','virtual_input','virtual_fault','virtual_status','virtual_stop','virtual_lock','virtual_replay_start','virtual_replay_stop','connect_simulation'].map(name=>window.__TAURI_INTERNALS__.invoke(name,{ticket:1,sequence:1,axes:{forward:1,right:0,up:0,yaw:0},fault:'battery_low'}).then(()=>({name,ok:true})).catch(e=>({name,ok:false,error:String(e)})))).then(done)",'args':[]})
+   assert len(outcome)==9 and all(not item['ok'] and 'not found' in item['error'] for item in outcome),outcome
    status=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('connection_status').then(()=>done({ok:true})).catch(e=>done({ok:false,error:String(e)}))",'args':[]});assert status['ok'],{'calls':outcome,'status':status}
+   available=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('simulation_available').then(done).catch(e=>done(String(e)))",'args':[]});assert available is False,available
    return json.dumps(outcome,ensure_ascii=False)
   check('release virtual IPC rejected and read-only status available',release_ipc)
   sys.exit(any(x['status']=='FAIL' for x in results))
@@ -919,7 +920,13 @@ try:
     if(!await deny(i('virtual_input',{ticket:v.ticket+1,sequence:4,axes,command:{id:3,kind:'ARM',mode:null}})))throw Error('wrong ticket');
     await i('virtual_stop',{ticket:v.ticket});let next;for(let n=0;n<50;n++){try{next=await i('virtual_start');break}catch(e){await sleep(30)}}if(!next||next.ticket===v.ticket)throw Error('new session');
     if(!await deny(i('virtual_input',{ticket:v.ticket,sequence:9,axes,command:{id:9,kind:'ARM',mode:null}})))throw Error('old session command');
-    let state=await i('virtual_status');if(state.ticket!==next.ticket||state.command!==null)throw Error('new session affected');await i('virtual_stop',{ticket:next.ticket});return {ok:true};
+    let state=await i('virtual_status');if(state.ticket!==next.ticket||state.command!==null)throw Error('new session affected');
+    await i('virtual_input',{ticket:next.ticket,sequence:1,axes,mockCommand:{id:1,kind:'ARM',behavior:'timeout'}});
+    if(!await deny(i('virtual_input',{ticket:next.ticket,sequence:2,axes,command:{id:1,kind:'ARM',mode:null}})))throw Error('internal command during mock accepted');
+    await i('virtual_stop',{ticket:next.ticket});let third;for(let n=0;n<50;n++){try{third=await i('virtual_start');break}catch(e){await sleep(30)}}if(!third)throw Error('third start');
+    await i('virtual_input',{ticket:third.ticket,sequence:1,axes,command:{id:1,kind:'ARM',mode:null}});
+    if(!await deny(i('virtual_input',{ticket:third.ticket,sequence:2,axes,mockCommand:{id:1,kind:'ARM',behavior:'accept'}})))throw Error('mock during internal command accepted');
+    await i('virtual_stop',{ticket:third.ticket});return {ok:true};
    })().then(done).catch(e=>done({ok:false,error:String(e)}))""",'args':[]})
    assert result.get('ok'),result
    journals=list(profile.rglob('virtual-control-events.jsonl'));assert len(journals)==1;shutil.copyfile(journals[0],out/'command-gates-events.jsonl')
@@ -1049,8 +1056,11 @@ try:
    wait_for("return document.querySelector('[aria-label=\"전송 없는 모의 SITL 명령\"]')?.innerText.includes('CANCELLED')",8)
    click_text('가상 제어 시작');wait_for("return document.querySelector('[aria-label=\"개발용 가상 제어\"]')?.innerText.includes('SIMULATION CONTROL')")
    request('unconfirmed','ACKNOWLEDGED')
-   click_text('가상 제어 종료');wait_for("return document.querySelector('[aria-label=\"전송 없는 모의 SITL 명령\"]')?.innerText.includes('OUTCOME_UNKNOWN')",8)
-   menu('종합 관제',0);menu('비행 제어',1)
+   for _ in range(5):
+    js("document.querySelector('nav button[aria-label=\"종합 관제\"]')?.click()")
+    wait_for("return document.querySelector('nav [aria-current=page]')?.getAttribute('aria-label')==='종합 관제'",3)
+    js("document.querySelector('nav button[aria-label=\"비행 제어\"]')?.click()")
+    wait_for("return document.querySelector('nav [aria-current=page]')?.getAttribute('aria-label')==='비행 제어'",3)
    wait_for("return document.querySelector('[aria-label=\"전송 없는 모의 SITL 명령\"]')?.innerText.includes('OUTCOME_UNKNOWN')",8)
    js("document.querySelector('[aria-label=\"전송 없는 모의 SITL 명령\"]')?.scrollIntoView({block:'center'})");screenshot('mock-outcome-history');click_text('가상 제어 시작')
    wait_for("return document.querySelector('[aria-label=\"전송 없는 모의 SITL 명령\"]')?.innerText.includes('OUTCOME_UNKNOWN')",8)

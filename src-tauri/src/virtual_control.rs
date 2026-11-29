@@ -647,6 +647,95 @@ mod journal_tests {
         }
     }
     #[test]
+    fn mock_response_racing_virtual_release_and_replay_claim_stays_scoped() {
+        use crate::flight_command::{Request, Status};
+        use crate::mock_commands::Target;
+        use crate::sitl_contract::SessionId;
+        for _ in 0..32 {
+            let manager = Arc::new(VirtualManager::default());
+            let connection = Arc::new(crate::connection::Manager::default());
+            let ticket = connection.claim_virtual().unwrap();
+            let now = Instant::now();
+            let target = Target {
+                system: 42,
+                component: 1,
+            };
+            {
+                let mut r = manager.inner.lock().unwrap();
+                let model_session = r.model.start();
+                assert!(r.model.acquire(model_session));
+                r.ticket = Some(ticket);
+                r.mock_commands.begin(SessionId(ticket), target).unwrap();
+                r.mock_commands
+                    .request(
+                        SessionId(ticket),
+                        target,
+                        &Request {
+                            id: 1,
+                            kind: "ARM".into(),
+                            mode: None,
+                        },
+                        now,
+                        Duration::from_secs(5),
+                    )
+                    .unwrap();
+            }
+            assert!(connection.claim_replay().is_err());
+            let barrier = Arc::new(std::sync::Barrier::new(4));
+            let m = manager.clone();
+            let b = barrier.clone();
+            let ack = std::thread::spawn(move || {
+                b.wait();
+                m.inner.lock().unwrap().mock_commands.ack(
+                    SessionId(ticket),
+                    target,
+                    1,
+                    true,
+                    now + Duration::from_millis(1),
+                );
+            });
+            let m = manager.clone();
+            let c = connection.clone();
+            let b = barrier.clone();
+            let release = std::thread::spawn(move || {
+                b.wait();
+                m.inner.lock().unwrap().revoke(&c)
+            });
+            let c = connection.clone();
+            let b = barrier.clone();
+            let replay = std::thread::spawn(move || {
+                b.wait();
+                c.claim_replay().ok()
+            });
+            barrier.wait();
+            ack.join().unwrap();
+            assert_eq!(release.join().unwrap(), Some(ticket));
+            let replay_ticket = replay.join().unwrap();
+            let mut r = manager.inner.lock().unwrap();
+            assert!(r.ticket.is_none());
+            assert!(matches!(
+                r.mock_commands.status(),
+                Some(Status::Cancelled | Status::OutcomeUnknown)
+            ));
+            let before = r.mock_commands.status().cloned();
+            r.mock_commands.ack(
+                SessionId(ticket),
+                target,
+                1,
+                false,
+                now + Duration::from_millis(2),
+            );
+            assert_eq!(r.mock_commands.status().cloned(), before);
+            assert_eq!(r.mock_commands.history().len(), 1);
+            drop(r);
+            if let Some(replay_ticket) = replay_ticket {
+                assert!(connection.release_replay(replay_ticket));
+            }
+            assert!(!connection.release_virtual(ticket));
+        }
+    }
+
+    #[test]
     fn mock_response_and_watchdog_race_never_revive_a_revoked_ticket() {
         use crate::flight_command::{Request, Status};
         use crate::mock_commands::Target;
