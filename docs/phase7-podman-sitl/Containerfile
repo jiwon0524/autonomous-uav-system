@@ -1,0 +1,4 @@
+FROM docker.io/library/ubuntu:24.04
+COPY osrf.gpg /usr/share/keyrings/osrf.gpg
+RUN echo 'deb [arch=amd64 signed-by=/usr/share/keyrings/osrf.gpg] http://packages.osrfoundation.org/gazebo/ubuntu-stable noble main' > /etc/apt/sources.list.d/gazebo.list && apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends gz-sim8-cli libgz-sim8-plugins libgz-physics7-dartsim libgz-rendering8-ogre2 libgz-sensors8-imu libgz-sensors8-navsat python3 iproute2 && rm -rf /var/lib/apt/lists/*
+COPY assets /opt/firescene-assets
