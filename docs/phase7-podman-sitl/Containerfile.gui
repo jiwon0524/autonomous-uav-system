@@ -1,0 +1,2 @@
+FROM localhost/firescene-sitl:transport-fix
+RUN apt-get update && DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends xvfb xauth webkit2gtk-driver libwebkit2gtk-4.1-0 && rm -rf /var/lib/apt/lists/*
