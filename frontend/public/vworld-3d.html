@@ -6,7 +6,7 @@
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' https://*.vworld.kr 'unsafe-inline' 'unsafe-eval' 'wasm-unsafe-eval' blob:; style-src 'self' https://*.vworld.kr 'unsafe-inline'; img-src 'self' https://*.vworld.kr data: blob:; connect-src 'self' https://*.vworld.kr; font-src 'self' https://*.vworld.kr data:; worker-src 'self' blob:; object-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'">
 <title>FireScene GCS · VWorld 3D</title>
 <style>
-html,body{margin:0;width:100%;height:100%;background:#141617;color:#f0f1ee;font:14px system-ui,sans-serif}body{display:flex;flex-direction:column}header{padding:10px 16px;background:#1b1e1f;border-bottom:1px solid #383e3c}header p{margin:4px 0;color:#a6adaa;font-size:12px}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 16px}input,button{font:inherit;background:#222627;color:#f0f1ee;border:1px solid #383e3c;border-radius:4px;padding:7px}input{width:min(360px,65vw)}button{cursor:pointer}#map{flex:1;min-height:180px}#status{color:#e3b977}#setup{padding:12px 16px}#setup p{color:#a6adaa}#setup[hidden]{display:none}
+html,body{margin:0;width:100%;height:100%;background:#141617;color:#f0f1ee;font:14px system-ui,sans-serif}body{display:flex;flex-direction:column}header{padding:10px 16px;background:#1b1e1f;border-bottom:1px solid #383e3c}header p{margin:4px 0;color:#a6adaa;font-size:12px}.toolbar{display:flex;flex-wrap:wrap;gap:8px;align-items:center;padding:8px 16px}input,button{font:inherit;background:#222627;color:#f0f1ee;border:1px solid #383e3c;border-radius:4px;padding:7px}input{width:min(360px,65vw)}button{cursor:pointer}.map-shell{position:relative;flex:1;min-height:180px}#map{width:100%;height:100%}.camera-controls{position:absolute;z-index:2;top:12px;left:12px;display:grid;grid-template-columns:repeat(3,auto);gap:4px}.camera-controls button{min-width:38px;background:#222627eF}.camera-controls button:focus-visible{outline:2px solid #e3b977;outline-offset:2px}#status{color:#e3b977}#setup{padding:12px 16px}#setup p{color:#a6adaa}#setup[hidden]{display:none}
 </style>
 <script>
 // Parser-inserted script is required because the official initializer uses document.write.
@@ -23,8 +23,12 @@ html,body{margin:0;width:100%;height:100%;background:#141617;color:#f0f1ee;font:
 <body>
 <header><strong>VWorld 3D · 실험 기능</strong><p>사전 공간정보 · 실시간 화재 또는 건물 내부 정보가 아닙니다. 비행 안전거리나 허용 구역을 표시하지 않습니다.</p></header>
 <div id="setup"><p>VWorld에 등록된 이 HTTPS 페이지에서 API 키를 입력하세요. 키는 이 탭의 세션 저장소에 남으며 제공자 요청에 포함됩니다.</p><input id="key" type="password" autocomplete="off" aria-label="VWorld API 키"><button id="save">3D 지도 시작</button><button id="clear">키 지우기</button></div>
-<div class="toolbar"><button data-view="north">북쪽</button><button data-view="south">남쪽</button><button data-view="east">동쪽</button><button data-view="west">서쪽</button><button data-view="top">상단</button><button data-view="reset">초기화</button><span>방위 기준 · 건물의 실제 정면과 무관</span><span id="status" role="status">준비 중</span></div>
-<div id="map" aria-label="VWorld 3D 지도"></div>
+<div class="toolbar"><button data-view="north">북쪽</button><button data-view="south">남쪽</button><button data-view="east">동쪽</button><button data-view="west">서쪽</button><button data-view="top">상단</button><button data-view="reset">선택 건물 중심</button><span>방위 기준 · 건물의 실제 정면과 무관</span><span id="status" role="status">준비 중</span></div>
+<div class="map-shell"><div id="map" aria-label="VWorld 3D 지도"></div>
+<div class="camera-controls" role="group" aria-label="카메라 조작">
+<button data-control="zoom-in" aria-label="확대" title="확대">+</button><button data-control="tilt-up" aria-label="위로 기울이기" title="위로 기울이기">↑</button><button data-control="zoom-out" aria-label="축소" title="축소">−</button>
+<button data-control="rotate-left" aria-label="왼쪽 회전" title="왼쪽 회전">↶</button><button data-control="tilt-down" aria-label="아래로 기울이기" title="아래로 기울이기">↓</button><button data-control="rotate-right" aria-label="오른쪽 회전" title="오른쪽 회전">↷</button>
+</div></div>
 <script>
 (function () {
   'use strict';
@@ -66,7 +70,7 @@ html,body{margin:0;width:100%;height:100%;background:#141617;color:#f0f1ee;font:
             name:'임무 조회 반경 · 비행 안전거리 아님',
             position:Cesium.Cartesian3.fromDegrees(lon,lat),
             ellipse:{semiMajorAxis:radius,semiMinorAxis:radius,heightReference:Cesium.HeightReference.CLAMP_TO_GROUND,
-              material:Cesium.Color.fromCssColorString('#e3b977').withAlpha(0.18),
+              material:Cesium.Color.fromCssColorString('#e3b977').withAlpha(0.35),
               outline:true,outlineColor:Cesium.Color.fromCssColorString('#e3b977')}
           });
           status.textContent='SDK 초기화됨 · 조회 반경 표시 요청 · 실제 건물·지형 수신 여부 미확인';
@@ -86,6 +90,21 @@ html,body{margin:0;width:100%;height:100%;background:#141617;color:#f0f1ee;font:
     document.querySelectorAll('[data-view]').forEach(button => button.addEventListener('click', () => {
       const view=button.dataset.view;
       if(view==='north') camera(0,-55,450); else if(view==='east') camera(90,-55,450); else if(view==='south') camera(180,-55,450); else if(view==='west') camera(270,-55,450); else if(view==='top') camera(0,-90,450); else camera(0,-55,900);
+    }));
+    document.querySelectorAll('[data-control]').forEach(button => button.addEventListener('click', () => {
+      if (!ready || typeof ws3d === 'undefined' || !ws3d.viewer || typeof Cesium === 'undefined') { status.textContent='카메라 준비 중'; return; }
+      const cam = ws3d.viewer.camera;
+      cam.cancelFlight();
+      const step = Cesium.Math.toRadians(15);
+      const distance = Math.max(10, Math.min(1000, cam.positionCartographic.height * 0.2));
+      switch (button.dataset.control) {
+        case 'zoom-in': cam.zoomIn(distance); break;
+        case 'zoom-out': cam.zoomOut(distance); break;
+        case 'rotate-left':
+        case 'rotate-right': cam.setView({orientation:{heading:cam.heading + (button.dataset.control === 'rotate-left' ? -step : step),pitch:Math.max(cam.pitch, -Math.PI / 2 + 0.001),roll:0}}); break;
+        case 'tilt-up': cam.lookUp(Math.min(step, Math.max(0, -0.05 - cam.pitch))); break;
+        case 'tilt-down': cam.lookDown(Math.min(step, Math.max(0, cam.pitch + Math.PI / 2))); break;
+      }
     }));
     if (radius > 0 && !ready) status.textContent += ' · 조회 반경 ' + radius + ' m 준비 중';
   } catch (_) { status.textContent='3D 지도 시작 실패 · API 인증, 연결 및 WebGL을 확인하세요'; setup.hidden=false; }
