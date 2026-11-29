@@ -22,13 +22,30 @@ def nested_mounts(root, mountinfo):
     return mounts
 
 
-def scan(root):
+def scan(root, require_protected=False):
     root = os.path.realpath(root)
     if not os.path.isdir(root):
         raise ValueError(f'not a directory: {root}')
     with open('/proc/self/mountinfo', encoding='utf-8') as info:
         submounts = set(nested_mounts(root, info))
     findings = [('nested-mount', path) for path in sorted(submounts)]
+    if require_protected:
+        if os.geteuid() == 0:
+            raise ValueError('protected ownership check must run as the unprivileged service user')
+        def check_protection(path, info):
+            if info.st_uid != 0:
+                findings.append(('not-root-owned', path))
+            if not stat.S_ISLNK(info.st_mode) and (info.st_mode & 0o022 or os.access(path, os.W_OK)):
+                findings.append(('writable', path))
+        parent = root
+        while True:
+            check_protection(parent, os.lstat(parent))
+            if parent == '/':
+                break
+            parent = os.path.dirname(parent)
+    else:
+        def check_protection(path, info):
+            pass
 
     def failure(error):
         findings.append(('inaccessible', error.filename or root))
@@ -42,6 +59,7 @@ def scan(root):
             try:
                 info = os.lstat(path)
                 mode = info.st_mode
+                check_protection(path, info)
                 if stat.S_ISLNK(mode):
                     resolved = os.path.realpath(path, strict=True)
                     if os.path.commonpath((root, resolved)) != root:
@@ -59,16 +77,17 @@ def scan(root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--require-protected', action='store_true', help='require root-owned non-writable tree and ancestors; run unprivileged')
     parser.add_argument('roots', nargs='+', help='candidate bind source directories')
     args = parser.parse_args()
     failed = False
     for path in args.roots:
-        root, findings = scan(path)
+        root, findings = scan(path, require_protected=args.require_protected)
         print(f'{root}: {len(findings)} finding(s)')
         for kind, name in findings:
             print(f'  {kind}: {name}')
         failed |= bool(findings)
-    print('NOT VERIFIED: race-free snapshot, future mount changes, writable file relays, host IPC or device isolation')
+    print('NOT VERIFIED: host privileged writers, mount changes, other file relays, host IPC or device isolation')
     print('DIAGNOSTIC ONLY: no service or simulator started')
     return 1 if failed else 0
 

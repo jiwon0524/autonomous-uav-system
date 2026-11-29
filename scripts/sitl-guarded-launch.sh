@@ -7,6 +7,8 @@ readonly RUNHOME="$PX4/build/firescene-sitl-service-home"
 [ "$(id -u)" -eq 1000 ] || { echo 'FAIL: expected ordinary user UID 1000'; exit 1; }
 # This audit must run in the same candidate service, with live host canaries.
 /usr/bin/python3 /opt/firescene-sitl-service-audit.py || { echo 'FAIL: candidate service audit'; exit 1; }
+# The read-only service mount alone does not prevent its host owner editing it.
+/usr/bin/python3 /opt/firescene-bind-audit.py --require-protected /opt/firescene-assets || { echo 'FAIL: host-writable asset snapshot'; exit 1; }
 # The checks are necessary but do not yet establish every host relay, device
 # cgroup and immutable bind boundary. Fail closed until that review is complete.
 echo 'BLOCKED: IPC and asset checks passed, but complete execution isolation is not yet verified. No simulator started.'

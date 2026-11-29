@@ -31,6 +31,18 @@ class BindAuditTest(unittest.TestCase):
             (root / 'link').symlink_to('source')
             self.assertEqual(audit.scan(str(root))[1], [])
 
+    def test_protected_tree_rejects_user_ownership_and_writable_parents(self):
+        if os.geteuid() == 0:
+            self.skipTest('requires unprivileged caller')
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory) / 'assets'
+            root.mkdir()
+            (root / 'payload').write_text('data')
+            _, findings = audit.scan(str(root), require_protected=True)
+            self.assertIn(('not-root-owned', str(root)), findings)
+            self.assertIn(('writable', str(root)), findings)
+            self.assertIn(('writable', '/tmp'), findings)
+
     def test_same_device_bind_and_escaped_paths_are_not_missed(self):
         rows = [
             '10 1 8:1 / /opt/data rw - ext4 /dev/a rw\n',
