@@ -30,6 +30,10 @@ pub struct Mission {
     pub purpose: String,
     pub assignee: String,
     pub notes: String,
+    #[serde(default)]
+    pub waypoints: Vec<[f64; 2]>,
+    #[serde(default)]
+    pub waypoint_site: Option<[f64; 2]>,
 }
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -127,6 +131,28 @@ fn validate(db: &Database) -> Result<(), &'static str> {
         }
         if m.status != "DRAFT" && (m.lon.is_none() || m.lat.is_none()) {
             return Err("저장하거나 보관할 임무에는 위치가 필요합니다");
+        }
+        if m.waypoints.len() > 100
+            || (!m.waypoints.is_empty() && m.lon.is_none())
+            || (m.status != "DRAFT" && m.waypoints.len() == 1)
+        {
+            return Err("경유점 개수 또는 현장 위치 오류");
+        }
+        if (!m.waypoints.is_empty()
+            && m.waypoint_site != m.lon.zip(m.lat).map(|(lon, lat)| [lon, lat]))
+            || (m.waypoints.is_empty() && m.waypoint_site.is_some())
+        {
+            return Err("경유점과 현장 위치가 일치하지 않습니다");
+        }
+        for (i, p) in m.waypoints.iter().enumerate() {
+            if !p[0].is_finite()
+                || !p[1].is_finite()
+                || !(-180.0..=180.0).contains(&p[0])
+                || !(-85.0..=85.0).contains(&p[1])
+                || m.waypoints[..i].contains(p)
+            {
+                return Err("경유점 좌표가 올바르지 않거나 중복됩니다");
+            }
         }
         if [
             &m.building_id,
@@ -314,8 +340,42 @@ mod tests {
             radius: 50.0,
             purpose: "".into(),
             assignee: "".into(),
+            waypoints: vec![],
+            waypoint_site: None,
             notes: "".into(),
         }
+    }
+    #[test]
+    fn waypoint_validation_and_legacy_read() {
+        let mut mission = sample();
+        let mut legacy = serde_json::to_value(&mission).unwrap();
+        legacy.as_object_mut().unwrap().remove("waypoints");
+        legacy.as_object_mut().unwrap().remove("waypoint_site");
+        assert!(serde_json::from_value::<Mission>(legacy)
+            .unwrap()
+            .waypoints
+            .is_empty());
+        mission.waypoints = vec![[127.0, 37.0], [127.001, 37.0]];
+        mission.waypoint_site = Some([127.0, 37.0]);
+        let mut db = Database {
+            missions: vec![mission],
+            ..Default::default()
+        };
+        assert!(validate(&db).is_ok());
+        db.missions[0].lon = Some(128.0);
+        assert!(validate(&db).is_err());
+        db.missions[0].lon = Some(127.0);
+        db.missions[0].waypoints.push([127.0, 37.0]);
+        assert!(validate(&db).is_err());
+        db.missions[0].waypoints = vec![[181.0, 37.0], [127.0, 37.0]];
+        assert!(validate(&db).is_err());
+        db.missions[0].waypoints = vec![[127.0, 37.0]];
+        assert!(validate(&db).is_err());
+        db.missions[0].status = "DRAFT".into();
+        assert!(validate(&db).is_ok());
+        db.missions[0].lon = None;
+        db.missions[0].lat = None;
+        assert!(validate(&db).is_err());
     }
     #[test]
     fn persistence_revision_and_corruption_protection() {

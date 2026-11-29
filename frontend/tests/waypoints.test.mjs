@@ -1,0 +1,10 @@
+import {strict as assert} from 'node:assert';
+import {routeDistance,validateRoute} from '../src/waypoints.ts';
+assert.equal(validateRoute([]),null);
+assert.match(validateRoute([[127,37]],true),/두 개/);
+assert.match(validateRoute([[127,37],[127,37]]),/중복/);
+assert.match(validateRoute([[181,37]]),/좌표/);
+assert.match(validateRoute([[127,NaN]]),/좌표/);
+assert.equal(validateRoute([[127,37],[127.001,37]],true),null);
+assert.ok(Math.abs(routeDistance([[0,0],[1,0]])-111195)<1);
+assert.equal(routeDistance([[0,0],[0,0]]),0);

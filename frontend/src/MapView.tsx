@@ -18,7 +18,7 @@ import { headingRotation } from './tacticalMap';
 import { alternateQuery, createSearchGate, mergeResults, normalizeQuery, rank, searchError, type SearchItem, type SearchKind, type SearchResponse } from './locationSearch';
 import { getCenter } from 'ol/extent';
 import LineString from 'ol/geom/LineString';
-import { Circle as CircleStyle, RegularShape, Fill, Stroke, Style } from 'ol/style';
+import { Circle as CircleStyle, RegularShape, Fill, Stroke, Style, Text } from 'ol/style';
 import { useGpsTelemetry } from './Telemetry';
 import { invoke, isTauri } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
@@ -37,7 +37,8 @@ export function MapSettings() {
   return <section className="connection-panel"><div className="section-heading"><h2>지도 설정</h2></div><label>VWorld API 키<input type="password" autoComplete="off" value={key} onChange={e=>setKey(e.target.value)}/></label><label>초기 중심 (경도, 위도)<input value={center} onChange={e=>setCenter(e.target.value)}/></label><button className="connection-button" onClick={()=>void save()}>지도 설정 저장</button><p>{message || '키는 이 기기의 로컬 설정에 저장되며 완전한 비밀 저장소가 아닙니다.'}</p><p>VWorld에서 API 키를 발급받고 사용 도메인 및 데스크톱 앱 허용 여부를 확인하세요. 인터넷 연결이 필요합니다.</p></section>;
 }
 export type MapSelection = {name:string; address:string; id:string; center:number[]; geometry:object|null; radius:number};
-export const MapView = memo(function MapView({ source, initialSelection, onSelection, radiusOverride, compact = false }: { source: string; initialSelection?: MapSelection | null; onSelection?: (selection:MapSelection|null)=>void; radiusOverride?: number; compact?: boolean }) {
+export const MapView = memo(function MapView({ source, initialSelection, onSelection, radiusOverride, compact = false, waypoints, onWaypoint, waypointMode=false }: { source: string; initialSelection?: MapSelection | null; onSelection?: (selection:MapSelection|null)=>void; radiusOverride?: number; compact?: boolean; waypoints?: [number,number][]; onWaypoint?: (p:[number,number])=>void; waypointMode?:boolean }) {
+  const routeFeatures=useRef(new VectorSource()); const waypointModeRef=useRef(waypointMode), waypointCallback=useRef(onWaypoint); waypointModeRef.current=waypointMode; waypointCallback.current=onWaypoint;
   const target = useRef<HTMLDivElement>(null); const mapRef = useRef<Map | null>(null); const savedView = useRef<{center:number[];zoom:number}|undefined>(undefined);
   const buildingFeatures = useRef(new VectorSource()); const areaFeatures = useRef(new VectorSource()); const buildingRequest = useRef(0); const lastBuildingRequest = useRef(0);
   const [building,setBuilding] = useState<Omit<MapSelection,'radius'>|null>(()=>initialSelection ? {name:initialSelection.name,address:initialSelection.address,id:initialSelection.id,center:initialSelection.center,geometry:initialSelection.geometry} : null); const [buildingStatus,setBuildingStatus] = useState(initialSelection ? '저장된 현장 위치' : '지도에서 건물을 선택하세요'); const [radius,setRadius] = useState(initialSelection?.radius ?? 50);
@@ -60,8 +61,9 @@ export const MapView = memo(function MapView({ source, initialSelection, onSelec
     source.on('tileloadstart', () => { if (!failed) setStatus('지도 불러오는 중'); });
     source.on('tileloadend', () => { if (!failed) setStatus('지도 타일 수신'); });
     source.on('tileloaderror', () => { failed = true; setStatus('지도 타일 오류 · 연결 또는 인증과 도메인 설정 확인'); });
-    const map = new Map({ target: target.current, layers: [new TileLayer({ source }), new VectorLayer({ source: features.current }), new VectorLayer({ source: searchFeatures.current }), new VectorLayer({ source: areaFeatures.current }), new VectorLayer({ source: buildingFeatures.current })], view: new View({ center: savedView.current?.center || fromLonLat(initialSelection?.center || initialCenter()), zoom: savedView.current?.zoom ?? 15 }), controls: controls().extend([new ScaleLine()]) }); mapRef.current = map;
+    const map = new Map({ target: target.current, layers: [new TileLayer({ source }), new VectorLayer({ source: features.current }), new VectorLayer({ source: searchFeatures.current }), new VectorLayer({ source: areaFeatures.current }), new VectorLayer({ source: buildingFeatures.current }), new VectorLayer({source:routeFeatures.current})], view: new View({ center: savedView.current?.center || fromLonLat(initialSelection?.center || initialCenter()), zoom: savedView.current?.zoom ?? 15 }), controls: controls().extend([new ScaleLine()]) }); mapRef.current = map;
     map.on('singleclick', async event => {
+      if(waypointModeRef.current){const p=toLonLat(event.coordinate);waypointCallback.current?.([p[0],p[1]]);return;}
       if (!isTauri()) { setBuildingStatus('건물 조회는 Tauri 앱에서 사용할 수 있습니다'); return; }
       const id = ++buildingRequest.current; if (Date.now() - lastBuildingRequest.current < 1000) { setBuildingStatus('잠시 후 다시 선택하세요'); return; } lastBuildingRequest.current = Date.now(); const coord = toLonLat(event.coordinate); setBuildingStatus('건물 조회 중');
       try {
@@ -106,6 +108,7 @@ export const MapView = memo(function MapView({ source, initialSelection, onSelec
     const polygon = incidentArea(building.center, radius); if (!polygon) return;
     const feature = new Feature(polygon); feature.setStyle(new Style({stroke:new Stroke({color:'#e3b977',width:2,lineDash:[6,5]}),fill:new Fill({color:'rgba(227,185,119,0.12)'})})); areaFeatures.current.addFeature(feature);
   }, [building,radius]);
+  useEffect(()=>{const layer=routeFeatures.current;layer.clear();if(!waypoints?.length)return;const valid=waypoints.filter(p=>p.length===2&&p.every(Number.isFinite)&&Math.abs(p[0])<=180&&Math.abs(p[1])<=85);if(valid.length!==waypoints.length)return;const coords=valid.map(p=>fromLonLat(p));if(coords.length>1){const line=new Feature(new LineString(coords));line.setStyle(new Style({stroke:new Stroke({color:'#e3b977',width:3})}));layer.addFeature(line);}coords.forEach((p,i)=>{const marker=new Feature(new Point(p));marker.setStyle(new Style({image:new CircleStyle({radius:10,fill:new Fill({color:'#e3b977'}),stroke:new Stroke({color:'#171b19',width:2})}),text:new Text({text:String(i+1),fill:new Fill({color:'#171b19'})})}));layer.addFeature(marker)});},[waypoints]);
   useEffect(() => { if (radiusOverride !== undefined && Number.isFinite(radiusOverride)) setRadius(radiusOverride); }, [radiusOverride]);
   useEffect(() => { onSelection?.(building ? {...building,radius} : null); }, [building,radius]);
   async function open3d() {
