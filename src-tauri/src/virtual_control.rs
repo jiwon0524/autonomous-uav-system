@@ -647,6 +647,96 @@ mod journal_tests {
         }
     }
     #[test]
+    fn mock_response_and_watchdog_race_never_revive_a_revoked_ticket() {
+        use crate::flight_command::{Request, Status};
+        use crate::mock_commands::Target;
+        use crate::sitl_contract::SessionId;
+        for _ in 0..32 {
+            let manager = Arc::new(VirtualManager::default());
+            manager
+                .journal
+                .set(Journal::new(16, |_| Ok(())))
+                .ok()
+                .unwrap();
+            let connection = Arc::new(crate::connection::Manager::default());
+            let ticket = connection.claim_virtual().unwrap();
+            let now = Instant::now();
+            let target = Target {
+                system: 42,
+                component: 1,
+            };
+            {
+                let mut runtime = manager.inner.lock().unwrap();
+                let session = runtime.model.start();
+                assert!(runtime.model.acquire(session));
+                assert!(runtime
+                    .model
+                    .input_ordered(session, 0, Axes::default(), now));
+                runtime.ticket = Some(ticket);
+                runtime
+                    .mock_commands
+                    .begin(SessionId(ticket), target)
+                    .unwrap();
+                runtime
+                    .mock_commands
+                    .request(
+                        SessionId(ticket),
+                        target,
+                        &Request {
+                            id: 1,
+                            kind: "ARM".into(),
+                            mode: None,
+                        },
+                        now,
+                        Duration::from_secs(5),
+                    )
+                    .unwrap();
+            }
+            manager.focus_lost.store(true, Ordering::SeqCst);
+            let barrier = Arc::new(std::sync::Barrier::new(3));
+            let a = manager.clone();
+            let b = barrier.clone();
+            let response = std::thread::spawn(move || {
+                b.wait();
+                let mut r = a.inner.lock().unwrap();
+                r.mock_commands.ack(
+                    SessionId(ticket),
+                    target,
+                    1,
+                    true,
+                    now + Duration::from_millis(1),
+                );
+            });
+            let a = manager.clone();
+            let c = connection.clone();
+            let b = barrier.clone();
+            let revoke = std::thread::spawn(move || {
+                b.wait();
+                watchdog_tick(&a, &c);
+            });
+            barrier.wait();
+            response.join().unwrap();
+            revoke.join().unwrap();
+            let mut r = manager.inner.lock().unwrap();
+            assert!(r.ticket.is_none());
+            assert!(matches!(
+                r.mock_commands.status(),
+                Some(Status::Cancelled | Status::OutcomeUnknown)
+            ));
+            let before = r.mock_commands.status().cloned();
+            r.mock_commands.ack(
+                SessionId(ticket),
+                target,
+                1,
+                true,
+                now + Duration::from_millis(2),
+            );
+            assert_eq!(r.mock_commands.status().cloned(), before);
+            assert_eq!(r.mock_commands.history().len(), 1);
+        }
+    }
+
+    #[test]
     fn watchdog_revokes_acknowledged_mock_session_without_accepting_late_ack() {
         use crate::flight_command::{Request, Status};
         use crate::mock_commands::Target;
@@ -969,6 +1059,8 @@ pub struct VirtualView {
     reason: String,
     safety: String,
     command: Option<crate::flight_command::View>,
+    mock_command: Option<crate::mock_commands::MockRecord>,
+    mock_history: Vec<crate::mock_commands::MockRecord>,
     aircraft: crate::flight_command::Aircraft,
 }
 impl Runtime {
@@ -1092,6 +1184,8 @@ impl Runtime {
             },
             safety,
             command: self.commands.view(),
+            mock_command: self.mock_commands.current(),
+            mock_history: self.mock_commands.history(),
             aircraft: self.commands.aircraft(),
         }
     }
@@ -1241,6 +1335,7 @@ pub fn virtual_input(
     sequence: u64,
     axes: Axes,
     command: Option<crate::flight_command::Request>,
+    mock_command: Option<crate::mock_commands::MockRequest>,
 ) -> Result<VirtualView, String> {
     // Window APIs may need the GUI thread. Never wait for it while holding the
     // runtime mutex needed by the independent watchdog.
@@ -1286,6 +1381,41 @@ pub fn virtual_input(
             runtime.model.lock();
             return Err(err);
         }
+    }
+    let internal_pending = runtime.commands.view().is_some_and(|v| {
+        matches!(
+            v.status,
+            crate::flight_command::Status::Requested
+                | crate::flight_command::Status::Validating
+                | crate::flight_command::Status::Pending
+                | crate::flight_command::Status::Acknowledged
+        )
+    });
+    let mock_pending = matches!(
+        runtime.mock_commands.status(),
+        Some(crate::flight_command::Status::Pending | crate::flight_command::Status::Acknowledged)
+    );
+    if (mock_command.is_some() && internal_pending) || (command.is_some() && mock_pending) {
+        return Err("다른 가상 명령 처리 중입니다".into());
+    }
+    if command.is_some() && mock_command.is_some() {
+        return Err("내부 가상 명령과 모의 명령을 동시에 요청할 수 없습니다".into());
+    }
+    if let Some(request) = mock_command {
+        runtime
+            .mock_commands
+            .start_mock(
+                crate::sitl_contract::SessionId(ticket),
+                crate::mock_commands::Target {
+                    system: 42,
+                    component: 1,
+                },
+                request,
+                now,
+            )
+            .map_err(str::to_owned)?;
+    } else {
+        runtime.mock_commands.advance_mock(now);
     }
     runtime.commands.manual_step(axes, step);
     // Same mutex protects authority, safety, model and command state; no vehicle transport.

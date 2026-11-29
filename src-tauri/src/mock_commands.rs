@@ -6,7 +6,37 @@ use crate::{
     sitl_adapter::SitlAdapter,
     sitl_contract::{Observation, SessionId},
 };
-use std::time::{Duration, Instant};
+use std::collections::VecDeque;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const HISTORY_LIMIT: usize = 32;
+
+#[derive(Clone, Debug, serde::Serialize)]
+pub(crate) struct MockRecord {
+    environment: &'static str,
+    session: u64,
+    system: u8,
+    component: u8,
+    request_id: u64,
+    kind: String,
+    status: Status,
+    recorded_at_ms: u64,
+    reason: &'static str,
+}
+
+#[derive(serde::Deserialize)]
+pub(crate) struct MockRequest {
+    pub id: u64,
+    pub kind: String,
+    pub behavior: String,
+}
+
+struct ActiveMetadata {
+    session: SessionId,
+    target: Target,
+    request_id: u64,
+    kind: String,
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct Target {
@@ -21,6 +51,9 @@ pub(crate) struct MockCommands {
     highest_session: u64,
     highest_request: u64,
     active: Option<SitlAdapter>,
+    active_metadata: Option<ActiveMetadata>,
+    history: VecDeque<MockRecord>,
+    behavior: Option<String>,
 }
 
 impl MockCommands {
@@ -34,7 +67,10 @@ impl MockCommands {
         self.target = Some(target);
         self.highest_session = session.0;
         self.highest_request = 0;
+        self.archive_terminal();
         self.active = None;
+        self.active_metadata = None;
+        self.behavior = None;
         Ok(())
     }
     pub(crate) fn request(
@@ -59,9 +95,96 @@ impl MockCommands {
             return Err("command pending");
         }
         let command = SitlAdapter::new(session, request, now, timeout)?;
+        self.archive_terminal();
         self.highest_request = request.id;
         self.active = Some(command);
+        self.active_metadata = Some(ActiveMetadata {
+            session,
+            target,
+            request_id: request.id,
+            kind: request.kind.clone(),
+        });
         Ok(())
+    }
+    pub(crate) fn start_mock(
+        &mut self,
+        session: SessionId,
+        target: Target,
+        request: MockRequest,
+        now: Instant,
+    ) -> Result<(), &'static str> {
+        if !matches!(
+            request.behavior.as_str(),
+            "accept" | "reject" | "timeout" | "unconfirmed"
+        ) {
+            return Err("invalid mock behavior");
+        }
+        let req = Request {
+            id: request.id,
+            kind: request.kind,
+            mode: None,
+        };
+        self.request(session, target, &req, now, Duration::from_secs(3))?;
+        self.behavior = Some(request.behavior);
+        Ok(())
+    }
+    pub(crate) fn advance_mock(&mut self, now: Instant) {
+        use crate::sitl_contract::ObservationValue;
+        self.tick(now);
+        let Some(meta) = self.active_metadata.as_ref() else {
+            return;
+        };
+        let (session, target, id, kind) = (
+            meta.session,
+            meta.target,
+            meta.request_id,
+            meta.kind.clone(),
+        );
+        let behavior = self.behavior.clone().unwrap_or_default();
+        match self.status() {
+            Some(Status::Pending) if behavior == "accept" || behavior == "unconfirmed" => {
+                self.ack(session, target, id, true, now)
+            }
+            Some(Status::Pending) if behavior == "reject" => {
+                self.ack(session, target, id, false, now)
+            }
+            Some(Status::Acknowledged) if behavior == "accept" => {
+                let value = match kind.as_str() {
+                    "ARM" => ObservationValue::Armed(true),
+                    "DISARM" => ObservationValue::Armed(false),
+                    "TAKEOFF" => ObservationValue::Airborne(true),
+                    "LAND" => ObservationValue::Airborne(false),
+                    "HOLD" => ObservationValue::Mode("Hold".into()),
+                    _ => return,
+                };
+                self.observe(
+                    target,
+                    &Observation {
+                        session,
+                        received: now,
+                        value,
+                    },
+                    now,
+                );
+            }
+            _ => {}
+        }
+        self.archive_terminal();
+    }
+    pub(crate) fn current(&self) -> Option<MockRecord> {
+        let meta = self.active_metadata.as_ref()?;
+        let command = self.active.as_ref()?;
+        Some(MockRecord {
+            environment: "MOCK_SITL_NO_TRANSPORT",
+            session: meta.session.0,
+            system: meta.target.system,
+            component: meta.target.component,
+            request_id: meta.request_id,
+            kind: meta.kind.clone(),
+            status: command.status().clone(),
+            recorded_at_ms: 0,
+            reason: "모의 명령 · 실제 PX4 상태 아님",
+        })
     }
     pub(crate) fn ack(
         &mut self,
@@ -88,13 +211,65 @@ impl MockCommands {
         if let Some(c) = &mut self.active {
             c.tick(now);
         }
+        self.archive_terminal();
     }
     pub(crate) fn revoke(&mut self) {
         if let Some(c) = &mut self.active {
             c.revoke();
         }
+        self.archive_terminal();
         self.session = None;
         self.target = None;
+    }
+    fn archive_terminal(&mut self) {
+        let Some(command) = self.active.as_ref() else {
+            return;
+        };
+        let Some(meta) = self.active_metadata.as_ref() else {
+            return;
+        };
+        let status = command.status();
+        if matches!(status, Status::Pending | Status::Acknowledged) {
+            return;
+        }
+        if self
+            .history
+            .iter()
+            .any(|r| r.session == meta.session.0 && r.request_id == meta.request_id)
+        {
+            return;
+        }
+        let reason = match status {
+            Status::OutcomeUnknown => command
+                .uncertain_reason()
+                .unwrap_or("승인 후 결과 확인 불가"),
+            Status::Cancelled => "승인 전 세션 종료",
+            Status::Timeout => "승인 전 시간 초과",
+            Status::Rejected => "모의 거부",
+            Status::Completed => "모의 상태 확인 완료",
+            _ => "모의 명령 종료",
+        };
+        if self.history.len() == HISTORY_LIMIT {
+            self.history.pop_front();
+        }
+        self.history.push_back(MockRecord {
+            environment: "MOCK_SITL_NO_TRANSPORT",
+            session: meta.session.0,
+            system: meta.target.system,
+            component: meta.target.component,
+            request_id: meta.request_id,
+            kind: meta.kind.clone(),
+            status: status.clone(),
+            recorded_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(u64::MAX as u128) as u64,
+            reason,
+        });
+    }
+    pub(crate) fn history(&self) -> Vec<MockRecord> {
+        self.history.iter().cloned().collect()
     }
     pub(crate) fn status(&self) -> Option<&Status> {
         self.active.as_ref().map(SitlAdapter::status)
@@ -139,6 +314,8 @@ mod tests {
         );
         assert_eq!(m.status(), Some(&Status::Pending));
         m.ack(s, v, 1, true, t + Duration::from_millis(2));
+        assert_eq!(m.status(), Some(&Status::Acknowledged));
+        m.ack(s, v, 1, false, t + Duration::from_millis(3));
         assert_eq!(m.status(), Some(&Status::Acknowledged));
         let obs = Observation {
             session: s,
@@ -205,6 +382,10 @@ mod tests {
         m.ack(session, v, 1, true, t + Duration::from_millis(1));
         m.revoke();
         assert_eq!(m.status(), Some(&Status::OutcomeUnknown));
+        assert_eq!(
+            m.history().last().unwrap().reason,
+            "승인 후 권한 또는 세션 종료"
+        );
         m.ack(session, v, 1, false, t + Duration::from_millis(2));
         let observation = Observation {
             session,
@@ -221,7 +402,39 @@ mod tests {
         m.ack(next, v, 1, true, t + Duration::from_millis(1));
         m.tick(t + Duration::from_secs(1));
         assert_eq!(m.status(), Some(&Status::OutcomeUnknown));
+        assert_eq!(
+            m.history().last().unwrap().reason,
+            "승인 후 상태 관찰 시간 초과"
+        );
         m.ack(next, v, 1, true, t + Duration::from_secs(2));
         assert_eq!(m.status(), Some(&Status::OutcomeUnknown));
+    }
+    #[test]
+    fn uncertain_history_survives_session_change_and_is_bounded() {
+        let t = Instant::now();
+        let v = target();
+        let mut m = MockCommands::default();
+        for session in 1..=35 {
+            let s = SessionId(session);
+            m.begin(s, v).unwrap();
+            m.request(s, v, &req(1), t, Duration::from_secs(1)).unwrap();
+            m.ack(s, v, 1, true, t + Duration::from_millis(1));
+            m.revoke();
+        }
+        let history = m.history();
+        assert_eq!(history.len(), HISTORY_LIMIT);
+        assert_eq!(history.first().unwrap().session, 4);
+        assert_eq!(history.last().unwrap().session, 35);
+        assert_eq!(history.last().unwrap().status, Status::OutcomeUnknown);
+        assert_eq!(
+            (
+                history.last().unwrap().system,
+                history.last().unwrap().component
+            ),
+            (1, 1)
+        );
+        m.begin(SessionId(36), v).unwrap();
+        m.ack(SessionId(35), v, 1, false, t + Duration::from_millis(2));
+        assert_eq!(m.history().last().unwrap().status, Status::OutcomeUnknown);
     }
 }

@@ -26,6 +26,7 @@ PARSER.add_argument('--version-only', help='verify the displayed application ver
 PARSER.add_argument('--preflight-only', action='store_true', help='verify read-only preflight screen')
 PARSER.add_argument('--virtual-only', action='store_true', help='verify virtual control integration')
 PARSER.add_argument('--phase7-command-only', action='store_true', help='verify development-only backend commands')
+PARSER.add_argument('--mock-sitl-only', action='store_true', help='verify development-only mock SITL command lifecycle')
 PARSER.add_argument('--phase72-flight-only', action='store_true', help='verify simulated aircraft manual control')
 PARSER.add_argument('--phase72-failsafe-only', choices=['battery','focus','watchdog'], help='verify active simulated flight neutralization')
 PARSER.add_argument('--phase7-command-timeout-only', action='store_true', help='verify simulated command timeout')
@@ -1032,6 +1033,36 @@ try:
    shutil.copyfile(journals[0],out/'command-timeout-events.jsonl')
    return 'held adapter timed out without virtual arming'
   check('phase7 backend command timeout',command_timeout)
+  sys.exit(any(x['status']=='FAIL' for x in results))
+ if args.mock_sitl_only:
+  wait_for("return !!document.querySelector('.first-run[role=dialog]')")
+  click_text('English');click_text('Skip setup');wait_for("return !document.querySelector('.first-run[role=dialog]')")
+  def mock_gui():
+   menu('비행 제어',1);wait_for("return !!document.querySelector('[aria-label=\"개발용 가상 제어\"]')",15)
+   click_text('가상 제어 시작');wait_for("return document.querySelector('[aria-label=\"개발용 가상 제어\"]')?.innerText.includes('SIMULATION CONTROL')")
+   def behavior(value):
+    js("const e=document.querySelector('[aria-label=\"전송 없는 모의 SITL 명령\"] select');e.value=arguments[0];e.dispatchEvent(new Event('change',{bubbles:true}))",value)
+   def request(value,status):
+    behavior(value);click_text('모의 ARM 요청');wait_for("return document.querySelector('[aria-label=\"전송 없는 모의 SITL 명령\"]')?.innerText.includes('현재 모의 명령: "+status+"')",10)
+   request('accept','COMPLETED');request('reject','REJECTED');request('timeout','TIMEOUT')
+   request('timeout','PENDING');click_text('가상 제어 종료')
+   wait_for("return document.querySelector('[aria-label=\"전송 없는 모의 SITL 명령\"]')?.innerText.includes('CANCELLED')",8)
+   click_text('가상 제어 시작');wait_for("return document.querySelector('[aria-label=\"개발용 가상 제어\"]')?.innerText.includes('SIMULATION CONTROL')")
+   request('unconfirmed','ACKNOWLEDGED')
+   click_text('가상 제어 종료');wait_for("return document.querySelector('[aria-label=\"전송 없는 모의 SITL 명령\"]')?.innerText.includes('OUTCOME_UNKNOWN')",8)
+   menu('종합 관제',0);menu('비행 제어',1)
+   wait_for("return document.querySelector('[aria-label=\"전송 없는 모의 SITL 명령\"]')?.innerText.includes('OUTCOME_UNKNOWN')",8)
+   js("document.querySelector('[aria-label=\"전송 없는 모의 SITL 명령\"]')?.scrollIntoView({block:'center'})");screenshot('mock-outcome-history');click_text('가상 제어 시작')
+   wait_for("return document.querySelector('[aria-label=\"전송 없는 모의 SITL 명령\"]')?.innerText.includes('OUTCOME_UNKNOWN')",8)
+   js("document.querySelector('[aria-label=\"전송 없는 모의 SITL 명령\"]')?.scrollIntoView({block:'center'})");screenshot('mock-new-session')
+   request('unconfirmed','ACKNOWLEDGED')
+   before=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_status').then(done)",'args':[]}); ticket=before['ticket'];assert ticket
+   command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];setTimeout(()=>{const until=Date.now()+1500;while(Date.now()<until){};done(true)},0)",'args':[]})
+   after=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_status').then(done)",'args':[]})
+   assert after['ticket'] is None and any(r['session']==ticket and r['status']=='OUTCOME_UNKNOWN' for r in after['mock_history']),after
+   denied=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_input',{ticket:arguments[0],sequence:9999,axes:{forward:0,right:0,up:0,yaw:0},mockCommand:{id:2,kind:'ARM',behavior:'accept'}}).then(()=>done(false)).catch(()=>done(true))",'args':[ticket]});assert denied
+   return 'mock manager GUI accept/reject/timeout/unknown, re-entry, new session and watchdog stale-ticket rejection'
+  check('integrated mock manager GUI',mock_gui)
   sys.exit(any(x['status']=='FAIL' for x in results))
  if args.phase7_command_only:
   wait_for("return !!document.querySelector('.first-run[role=dialog]')")

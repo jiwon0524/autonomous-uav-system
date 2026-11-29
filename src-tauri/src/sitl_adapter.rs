@@ -24,6 +24,7 @@ pub(crate) struct SitlAdapter {
     last_observation: Option<Instant>,
     desired: Desired,
     status: Status,
+    uncertain_reason: Option<&'static str>,
 }
 
 impl SitlAdapter {
@@ -59,16 +60,21 @@ impl SitlAdapter {
             last_observation: None,
             desired,
             status: Status::Pending,
+            uncertain_reason: None,
         })
     }
     pub(crate) fn status(&self) -> &Status {
         &self.status
+    }
+    pub(crate) fn uncertain_reason(&self) -> Option<&'static str> {
+        self.uncertain_reason
     }
     pub(crate) fn tick(&mut self, now: Instant) {
         if matches!(self.status, Status::Pending | Status::Acknowledged)
             && (now < self.started || now >= self.deadline)
         {
             self.status = if self.status == Status::Acknowledged {
+                self.uncertain_reason = Some("승인 후 상태 관찰 시간 초과");
                 Status::OutcomeUnknown
             } else {
                 Status::Timeout
@@ -132,6 +138,7 @@ impl SitlAdapter {
     pub(crate) fn revoke(&mut self) {
         if matches!(self.status, Status::Pending | Status::Acknowledged) {
             self.status = if self.status == Status::Acknowledged {
+                self.uncertain_reason = Some("승인 후 권한 또는 세션 종료");
                 Status::OutcomeUnknown
             } else {
                 Status::Cancelled
