@@ -1,3 +1,11 @@
+# 2026-12-01 Phase 7-G-0-B 완료 체크포인트
+
+기준 `194345c`, `phase7-flight-control`. 개발 전용 무전송 모의 명령 이력의 제한 저장 및 조회 전용 재시작 복구를 검증했다. 저장 경로, 비동기 기록 손실 가능성, 강제 종료 및 전원 장애 제한, 시험 상세는 `docs/phase7g/phase7g0b-mock-history.md`. 실제 송신용 write-ahead 기록은 아니다. 실제 PX4 명령 및 기체 제어 잠금 유지, 원격 push·병합·Release 금지.
+
+재실행: 모의 저장 Rust 7개, 전체 simulation Rust 113개(1 ignored) 및 권한 시험, 프런트엔드 24개 파일, TypeScript/Vite, 기본·simulation debug 빌드 PASS. 최초 sandbox 전체 시험의 9개 루프백 EPERM은 권한 상승 재실행에서 해소됐다. 실제 Tauri 정상 세션 종료/재시작, 승인 후 SIGKILL/재시작, 손상 기록 fail-closed, 모의 명령 및 내부 가상 조종 PASS. Simulation Release 빌드 및 실제 IPC 8개 미등록 PASS. GUI 증거는 `/tmp/firescene-7g0b-resume-{normal,kill,corrupt,mock,release}` 및 `/tmp/firescene-phase7f-refactor-gui` (임시 경로), 이전 증거는 보고서 참조. 정상 시험은 가상 세션을 먼저 종료했다. 활성 세션 상태의 앱 종료 및 실제 Tauri 저장 중 디스크 실패는 별도 미검증이다.
+
+7-G-0-B는 위 제한이 있는 개발용 모의 기능으로 완료. 다음 7-G-0-C는 별도 범위에 따른 무전송 설계·시험만 진행 가능하며, 실제 PX4 명령은 식별·전송·내구성 및 독립 검토와 명시적 별도 승인 전 금지. 아래 상태 블록은 로컬 커밋 직전 관찰이므로 커밋 후 HEAD 및 작업 트리 차이는 예상된다.
+
 # Phase 7-1 안전 검증 및 Phase 7-2 가상 비행 체크포인트
 
 개발 Tauri 명령 안전 13개, 가상 비행 GUI와 이동 중 배터리·X11 포커스·watchdog 중립 PASS. 실제 기체 송신은 잠금이며 모델은 비행 물리가 아니다. Windows RX 0의 원인은 미확정이고 진단만 개선했다. PX4 1.16 SITL·Windows 실기 재검증 NOT TESTED. 자세한 범위와 잔여는 docs/phase7-step2-validation.md 및 docs/phase7-windows-usb-diagnosis.md. 원격 작업 금지.
@@ -77,23 +85,55 @@ Tauri bundler 2.10.6 템플릿에 사용자 지정 Welcome 페이지를 추가�
 ```context-handoff-state
 {
   "schema_version": 1,
-  "updated_at": "2026-11-26T06:52:50.073554+00:00",
-  "project_root_hint": "<PROJECT_ROOT>",
-  "host": "<HOST>",
+  "updated_at": "2026-12-01T05:29:25.834048+00:00",
+  "project_root_hint": "/home/jiwon/FireScene-Development/phase7",
+  "host": "jiwon-System-Product-Name",
   "git": {
-    "head": "08385c677d3333a7e017f2c20dfe79593019b2b1",
-    "branch": "phase5-safety-manual-control",
+    "head": "194345c313fae88451fe1787e17b255c57fb768d",
+    "branch": "phase7-flight-control",
     "status": [
       {
+        "status": " M",
+        "path": "frontend/src/SimulationCommands.tsx"
+      },
+      {
+        "status": " M",
+        "path": "frontend/src/VirtualControl.tsx"
+      },
+      {
+        "status": " M",
+        "path": "frontend/tests/simulation-commands.test.mjs"
+      },
+      {
+        "status": " M",
+        "path": "src-tauri/src/main.rs"
+      },
+      {
+        "status": " M",
+        "path": "src-tauri/src/mock_commands.rs"
+      },
+      {
+        "status": " M",
+        "path": "src-tauri/src/virtual_control.rs"
+      },
+      {
+        "status": " M",
+        "path": "tests/desktop_qa/run.py"
+      },
+      {
         "status": "??",
-        "path": "docs/stage0-cleanup-report.md"
+        "path": "docs/phase7g/phase7g0b-mock-history.md"
+      },
+      {
+        "status": "??",
+        "path": "src-tauri/src/mock_history_store.rs"
       }
     ]
   },
   "evidence": [
     {
-      "path": "docs/phase5-validation-report.md",
-      "sha256": "289999b85d9c4ab5b724211b219b90feafe5e021527d1cf023a627cc54a27f51"
+      "path": "docs/phase7g/phase7g0b-mock-history.md",
+      "sha256": "8eb3cac9ba7b951c7c4f7d3510d350a7d26b9227d64b8593f7944d36d262bbf8"
     }
   ],
   "processes": {

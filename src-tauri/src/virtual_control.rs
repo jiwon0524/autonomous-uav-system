@@ -312,6 +312,7 @@ fn append_journal_at(dir: &std::path::Path, ticket: u64, code: &str) -> Result<(
             code: code.into(),
             reason: None,
             command: None,
+            mock_snapshot: None,
             time_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -344,6 +345,7 @@ struct JournalEvent {
     time_ms: u64,
     reason: Option<String>,
     command: Option<crate::flight_command::View>,
+    mock_snapshot: Option<Vec<serde_json::Value>>,
 }
 struct Journal {
     sender: mpsc::SyncSender<JournalEvent>,
@@ -398,6 +400,7 @@ impl Journal {
             code: "command_state".into(),
             reason: None,
             command: Some(command),
+            mock_snapshot: None,
             time_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -411,6 +414,26 @@ impl Journal {
         }
         Ok(())
     }
+    fn send_mock(&self, rows: Vec<serde_json::Value>) -> Result<(), String> {
+        if !self.healthy() {
+            return Err("모의 기록 저장 오류".into());
+        }
+        let event = JournalEvent {
+            ticket: 0,
+            code: String::new(),
+            time_ms: 0,
+            reason: None,
+            command: None,
+            mock_snapshot: Some(rows),
+        };
+        self.pending.fetch_add(1, Ordering::SeqCst);
+        if self.sender.try_send(event).is_err() {
+            self.pending.fetch_sub(1, Ordering::SeqCst);
+            self.failed.store(true, Ordering::SeqCst);
+            return Err("모의 기록 큐 오류".into());
+        }
+        Ok(())
+    }
     fn send_reason(&self, ticket: u64, code: &str, reason: Option<&str>) -> Result<(), String> {
         if !self.healthy() {
             return Err("가상 이벤트 기록 오류".into());
@@ -420,6 +443,7 @@ impl Journal {
             code: code.into(),
             reason: reason.map(str::to_owned),
             command: None,
+            mock_snapshot: None,
             time_ms: std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
                 .unwrap_or_default()
@@ -1119,6 +1143,10 @@ struct Runtime {
     simulated_fault: bool,
     commands: crate::flight_command::Manager,
     mock_commands: crate::mock_commands::MockCommands,
+    recovered_mock_history: Vec<serde_json::Value>,
+    mock_history_error: Option<String>,
+    mock_history_warning: Option<String>,
+    last_mock_snapshot: String,
 }
 impl Default for Runtime {
     fn default() -> Self {
@@ -1133,6 +1161,10 @@ impl Default for Runtime {
             simulated_fault: false,
             commands: crate::flight_command::Manager::default(),
             mock_commands: crate::mock_commands::MockCommands::default(),
+            recovered_mock_history: Vec::new(),
+            mock_history_error: None,
+            mock_history_warning: None,
+            last_mock_snapshot: String::new(),
         }
     }
 }
@@ -1150,6 +1182,9 @@ pub struct VirtualView {
     command: Option<crate::flight_command::View>,
     mock_command: Option<crate::mock_commands::MockRecord>,
     mock_history: Vec<crate::mock_commands::MockRecord>,
+    recovered_mock_history: Vec<serde_json::Value>,
+    mock_history_error: Option<String>,
+    mock_history_warning: Option<String>,
     aircraft: crate::flight_command::Aircraft,
 }
 impl Runtime {
@@ -1167,6 +1202,29 @@ impl Runtime {
         Some(ticket)
     }
 
+    fn save_mock(&mut self, journal: Option<&Journal>) -> Result<(), String> {
+        let mut rows = self
+            .mock_commands
+            .history()
+            .iter()
+            .map(|r| serde_json::to_value(r).expect("serializable mock record"))
+            .collect::<Vec<_>>();
+        if let Some(current) = self.mock_commands.current() {
+            let row = serde_json::to_value(current).map_err(|e| e.to_string())?;
+            if !rows
+                .iter()
+                .any(|r| r["session"] == row["session"] && r["request_id"] == row["request_id"])
+            {
+                rows.push(row);
+            }
+        }
+        let key = serde_json::to_string(&rows).map_err(|e| e.to_string())?;
+        if key != self.last_mock_snapshot && !rows.is_empty() {
+            journal.ok_or("모의 기록 미준비")?.send_mock(rows)?;
+            self.last_mock_snapshot = key;
+        }
+        Ok(())
+    }
     fn watchdog_due(&self, now: Instant) -> bool {
         self.ticket.is_some()
             && (self.model.authority() != Authority::Control
@@ -1275,6 +1333,9 @@ impl Runtime {
             command: self.commands.view(),
             mock_command: self.mock_commands.current(),
             mock_history: self.mock_commands.history(),
+            recovered_mock_history: self.recovered_mock_history.clone(),
+            mock_history_error: self.mock_history_error.clone(),
+            mock_history_warning: self.mock_history_warning.clone(),
             aircraft: self.commands.aircraft(),
         }
     }
@@ -1285,11 +1346,29 @@ impl Runtime {
 pub fn start_watchdog(app: tauri::AppHandle) {
     use tauri::Manager as _;
     let dir = app.path().app_data_dir();
+    let mut store = dir
+        .as_ref()
+        .map_err(|_| "모의 기록 경로 오류".to_string())
+        .and_then(|p| crate::mock_history_store::MockHistoryStore::open(p));
+    if let Ok(mut runtime) = app.state::<VirtualManager>().inner.lock() {
+        match &store {
+            Ok(history) => {
+                runtime.recovered_mock_history = history.previous();
+                runtime.mock_history_warning = history.warning();
+            }
+            Err(error) => runtime.mock_history_error = Some(error.clone()),
+        }
+    }
     let log = Journal::new(128, move |event| {
         let dir = dir
             .as_ref()
             .map_err(|_| "가상 이벤트 경로 오류".to_string())?;
-        append_event_at(dir, event)
+        let history = store.as_mut().map_err(|e| e.clone())?;
+        if let Some(rows) = &event.mock_snapshot {
+            history.update(rows)
+        } else {
+            append_event_at(dir, event)
+        }
     });
     // Probe asynchronously. Start remains unavailable until it completes.
     let _ = log.send(0, "");
@@ -1310,6 +1389,7 @@ fn watchdog_tick(manager: &VirtualManager, connection: &crate::connection::Manag
         return;
     }
     runtime.mock_commands.tick(Instant::now());
+    let _ = runtime.save_mock(manager.journal.get());
     // Never synchronously query the GUI thread here: a hung webview must
     // not prevent lease expiry. Window events provide an early signal.
     let reason = if manager.journal.get().is_none_or(|j| !j.healthy()) {
@@ -1324,6 +1404,9 @@ fn watchdog_tick(manager: &VirtualManager, connection: &crate::connection::Manag
         None
     };
     if let Some(reason) = reason {
+        if reason == "journal_error" {
+            runtime.mock_history_error = Some("기록 저장 오류 또는 기록 누락 가능".into());
+        }
         let had_fault = runtime.simulated_fault;
         if let Some(command) = runtime.commands.cancel() {
             if let (Some(ticket), Some(log)) = (runtime.ticket, manager.journal.get()) {
@@ -1331,6 +1414,7 @@ fn watchdog_tick(manager: &VirtualManager, connection: &crate::connection::Manag
             }
         }
         if let Some(ticket) = runtime.revoke(connection) {
+            let _ = runtime.save_mock(manager.journal.get());
             // No new session can start until the runtime lock is released.
             // Logging failure must never undo the already completed revoke.
             if let Some(log) = manager.journal.get() {
@@ -1436,6 +1520,7 @@ pub fn virtual_input(
         return Err("가상 세션이 일치하지 않습니다".into());
     }
     if manager.journal.get().is_none_or(|j| !j.healthy()) {
+        runtime.mock_history_error = Some("기록 저장 오류 또는 기록 누락 가능".into());
         runtime.model.lock();
         return Err("가상 이벤트 기록 오류 · 가상 입력 잠김".into());
     }
@@ -1505,6 +1590,10 @@ pub fn virtual_input(
             .map_err(str::to_owned)?;
     } else {
         runtime.mock_commands.advance_mock(now);
+    }
+    if let Err(err) = runtime.save_mock(manager.journal.get()) {
+        runtime.model.lock();
+        return Err(err);
     }
     runtime.commands.manual_step(axes, step);
     // Same mutex protects authority, safety, model and command state; no vehicle transport.
@@ -1617,6 +1706,7 @@ pub fn virtual_stop(
     if runtime.revoke(&connection).is_none() {
         return Err("가상 권한 해제 오류".into());
     }
+    runtime.save_mock(manager.journal.get())?;
     if had_fault {
         journal(&app, ticket, "simulated_warning_ended")?;
     }

@@ -4,18 +4,20 @@ mod companion;
 mod connection;
 #[cfg(all(feature = "simulation", debug_assertions))]
 mod flight_command;
-#[cfg(all(feature = "simulation", debug_assertions))]
-mod sitl_contract;
-#[cfg(all(feature = "simulation", debug_assertions))]
-mod sitl_adapter;
-#[cfg(all(feature = "simulation", debug_assertions))]
-mod mock_commands;
 mod map;
 mod map3d;
 mod missions;
+#[cfg(all(feature = "simulation", debug_assertions))]
+mod mock_commands;
+#[cfg(all(feature = "simulation", debug_assertions))]
+mod mock_history_store;
 mod qgc;
 mod recording;
 mod safety;
+#[cfg(all(feature = "simulation", debug_assertions))]
+mod sitl_adapter;
+#[cfg(all(feature = "simulation", debug_assertions))]
+mod sitl_contract;
 mod spatial;
 mod telemetry;
 #[cfg(all(feature = "simulation", debug_assertions))]

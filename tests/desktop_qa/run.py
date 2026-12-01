@@ -27,6 +27,10 @@ PARSER.add_argument('--preflight-only', action='store_true', help='verify read-o
 PARSER.add_argument('--virtual-only', action='store_true', help='verify virtual control integration')
 PARSER.add_argument('--phase7-command-only', action='store_true', help='verify development-only backend commands')
 PARSER.add_argument('--mock-sitl-only', action='store_true', help='verify development-only mock SITL command lifecycle')
+PARSER.add_argument('--mock-history-restart-only', action='store_true', help='verify mock history after app SIGKILL and restart')
+PARSER.add_argument('--mock-history-normal-only', action='store_true', help='verify mock history after normal session stop and app restart')
+PARSER.add_argument('--mock-history-write-kill-only', action='store_true', help='kill app during mock history atomic write')
+PARSER.add_argument('--mock-history-corrupt-only', action='store_true', help='verify corrupt mock history fails closed')
 PARSER.add_argument('--phase72-flight-only', action='store_true', help='verify simulated aircraft manual control')
 PARSER.add_argument('--phase72-failsafe-only', choices=['battery','focus','watchdog'], help='verify active simulated flight neutralization')
 PARSER.add_argument('--phase7-command-timeout-only', action='store_true', help='verify simulated command timeout')
@@ -64,6 +68,7 @@ with socket.socket() as probe:
 # Refuse any persistent or user-owned data directory as a test profile.
 profile=pathlib.Path(tempfile.mkdtemp(prefix='firescene-qa-',dir='/tmp'))
 env=os.environ.copy()
+if args.mock_history_write_kill_only: env['FIRESCENE_QA_MOCK_WRITE_PAUSE']='1'
 if args.phase7_command_gates_only or args.phase7_command_timeout_only or (args.phase7_command_fault_only and args.phase7_command_fault_only != 'applied_loss') or args.phase7_command_journal_failure_only or args.phase7_command_watchdog_only: env['FIRESCENE_QA_COMMAND_HOLD']='1'
 if args.phase7_command_fault_only == 'applied_loss': env['FIRESCENE_QA_HOLD_AFTER_APPLY']='1'
 if args.phase7_command_fault_only: env['FIRESCENE_QA_RECOVERY']='1'
@@ -91,6 +96,10 @@ if args.serial_recovery:
  pty_thread=threading.Thread(target=pty_feed,daemon=True);pty_thread.start()
 for k,v in [('XDG_CONFIG_HOME','config'),('XDG_DATA_HOME','data'),('XDG_CACHE_HOME','cache')]:
  p=profile/v; p.mkdir(mode=0o700); env[k]=str(p)
+if args.mock_history_corrupt_only:
+ corrupt_file=profile/'data/org.firescene.gcs/mock-command-history-v1.json'
+ corrupt_file.parent.mkdir(mode=0o700,parents=True)
+ corrupt_file.write_text('{corrupt fixture')
 if args.with_map_key:
  source=pathlib.Path.home()/'.config/org.firescene.gcs/vworld-api-key'
  dest=profile/'config/org.firescene.gcs/vworld-api-key'; dest.parent.mkdir(mode=0o700,parents=True); shutil.copyfile(source,dest); dest.chmod(0o600)
@@ -1050,6 +1059,70 @@ try:
    shutil.copyfile(journals[0],out/'command-timeout-events.jsonl')
    return 'held adapter timed out without virtual arming'
   check('phase7 backend command timeout',command_timeout)
+  sys.exit(any(x['status']=='FAIL' for x in results))
+ if args.mock_history_corrupt_only:
+  def history_corrupt():
+   wait_for("return !!document.querySelector('.first-run[role=dialog]')")
+   click_text('English');click_text('Skip setup');wait_for("return !document.querySelector('.first-run[role=dialog]')")
+   menu('비행 제어',1)
+   wait_for("return document.querySelector('[aria-label=\"시뮬레이션 명령 상태\"] [role=alert]')?.innerText.includes('가상 제어 잠김')",15)
+   result=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1],i=window.__TAURI_INTERNALS__.invoke;Promise.all([i('virtual_status'),i('virtual_start').then(()=>({accepted:true})).catch(e=>({accepted:false,error:String(e)}))]).then(done)",'args':[]})
+   assert result[0]['ticket'] is None and result[0]['mock_history_error'] and not result[1]['accepted'],result
+   assert corrupt_file.read_text()=='{corrupt fixture'
+   screenshot('corrupt-history')
+   return 'corrupt history preserved, error displayed, virtual authority denied'
+  check('corrupt mock history fails closed',history_corrupt)
+  sys.exit(any(x['status']=='FAIL' for x in results))
+ if args.mock_history_restart_only or args.mock_history_normal_only or args.mock_history_write_kill_only:
+  def history_restart():
+   global sid
+   import signal
+   wait_for("return !!document.querySelector('.first-run[role=dialog]')")
+   click_text('English');click_text('Skip setup');wait_for("return !document.querySelector('.first-run[role=dialog]')")
+   menu('비행 제어',1);wait_for("return !!document.querySelector('[aria-label=\"개발용 가상 제어\"]')",15)
+   click_text('가상 제어 시작');wait_for("return document.querySelector('[aria-label=\"개발용 가상 제어\"]')?.innerText.includes('SIMULATION CONTROL')")
+   click_text('모의 ARM 요청');wait_for("return document.querySelector('[aria-label=\"전송 없는 모의 SITL 명령\"]')?.innerText.includes('현재 모의 명령: COMPLETED')",10)
+   js("const e=document.querySelector('[aria-label=\"전송 없는 모의 SITL 명령\"] select');e.value='unconfirmed';e.dispatchEvent(new Event('change',{bubbles:true}))")
+   click_text('모의 ARM 요청');wait_for("return document.querySelector('[aria-label=\"전송 없는 모의 SITL 명령\"]')?.innerText.includes('현재 모의 명령: ACKNOWLEDGED')",10)
+   files=list(profile.rglob('mock-command-history-v1.json'));assert len(files)==1,files
+   deadline=time.monotonic()+3
+   while time.monotonic()<deadline:
+    data=json.loads(files[0].read_text())
+    if args.mock_history_write_kill_only and list(files[0].parent.glob('mock-command-history-v1.*.tmp')): break
+    if not args.mock_history_write_kill_only and any(x['status']=='ACKNOWLEDGED' for x in data['records']): break
+    time.sleep(.02)
+   else: raise AssertionError('acknowledged snapshot was not persisted')
+   shutil.copyfile(files[0],out/'mock-before-kill.json')
+   if args.mock_history_normal_only:
+    click_text('가상 제어 종료')
+    deadline=time.monotonic()+5
+    while time.monotonic()<deadline:
+     if any(x['status']=='OUTCOME_UNKNOWN' for x in json.loads(files[0].read_text())['records']): break
+     time.sleep(.05)
+    else: raise AssertionError('normal stop outcome not persisted')
+    shutil.copyfile(files[0],out/'mock-after-normal-stop.json')
+   else:
+    os.kill(find_main_pid(),signal.SIGKILL)
+   try: command('DELETE','')
+   except Exception: pass
+   sid=None
+   response=call('POST','/session',{'capabilities':{'alwaysMatch':{'browserName':'wry','tauri:options':{'application':str(pathlib.Path(args.app).resolve())}}}});sid=response['sessionId']
+   wait_for("return !!document.querySelector('nav[aria-label=\"주 메뉴\"]')",20)
+   state=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_status').then(done).catch(e=>done({error:String(e)}))",'args':[]})
+   assert state['ticket'] is None and state['mock_command'] is None,state
+   if args.mock_history_write_kill_only: assert state['mock_history_warning'],state
+   recovered=state['recovered_mock_history'];assert any(r['status']=='COMPLETED' and r['confirmed'] for r in recovered),recovered
+   assert any(r['status']=='OUTCOME_UNKNOWN' and not r['confirmed'] for r in recovered),recovered
+   assert all(r['previous_run'] for r in recovered),recovered
+   menu('비행 제어',1);wait_for("return document.querySelector('[aria-label=\"전송 없는 모의 SITL 명령\"]')?.innerText.includes('OUTCOME_UNKNOWN')",10)
+   click_text('가상 제어 시작');wait_for("return document.querySelector('[aria-label=\"개발용 가상 제어\"]')?.innerText.includes('SIMULATION CONTROL')")
+   click_text('모의 ARM 요청');wait_for("return document.querySelector('[aria-label=\"전송 없는 모의 SITL 명령\"]')?.innerText.includes('현재 모의 명령: COMPLETED')",10)
+   after=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('virtual_status').then(done)",'args':[]})
+   assert after['ticket'] and after['mock_history'] and after['recovered_mock_history'],after
+   assert all(r['previous_run'] for r in after['recovered_mock_history']),after
+   (out/'mock-after-restart.json').write_text(json.dumps(after,ensure_ascii=False,indent=2))
+   return ('normal stop' if args.mock_history_normal_only else ('SIGKILL during atomic write' if args.mock_history_write_kill_only else 'SIGKILL after durable ACK')) + ': previous unknown and completed restored, no authority or command restored, new session separate'
+  check('mock history process restart',history_restart)
   sys.exit(any(x['status']=='FAIL' for x in results))
  if args.mock_sitl_only:
   wait_for("return !!document.querySelector('.first-run[role=dialog]')")

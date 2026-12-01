@@ -14,9 +14,9 @@ test('virtual commands remain locked without authority and distinguish acknowled
   const {SimulationCommands}=await import(pathToFileURL(`${process.cwd()}/${path}`));
   const command={id:1,session:1,kind:'ARM',status:'ACKNOWLEDGED',reason:null,armed:false,mode:'Position',model_applied:false};
   const render=(authority,cmd=command)=>renderToStaticMarkup(React.createElement(SimulationCommands,{ticket:1,authority,command:cmd,onRequest:()=>{}}));
-  assert.match(render('CONTROL LOCKED'),/앱을 종료하거나 재시작하면 사라집니다/);
-  assert.match(render('CONTROL LOCKED'),/이전 앱 실행의 연결 세션 및 모의 기록은 복구되지 않습니다/);
-  assert.match(render('CONTROL LOCKED'),/종료 시 진행 중이던 요청은 결과 확인 불가/);
+  assert.match(render('CONTROL LOCKED'),/이전 실행 기록은 조회 전용/);
+  assert.match(render('CONTROL LOCKED'),/앱 종료 전 기록되지 않은 요청은 복구할 수 없습니다/);
+  assert.match(render('CONTROL LOCKED'),/완료되지 않은 이전 요청은 결과 확인 불가/);
   const locked=render('CONTROL LOCKED');assert.match(locked,/권한: CONTROL_LOCKED/);assert.match(locked,/<button[^>]*disabled[^>]*>ARM<\/button>/);
   const ack=render('SIMULATION CONTROL');assert.match(ack,/모의 승인 · 상태 확인 대기/);assert.doesNotMatch(ack,/모의 상태 확인 완료/);
   const uncertain=render('SIMULATION CONTROL',{...command,status:'TIMEOUT',model_applied:true});assert.match(uncertain,/결과 확인 불가/);

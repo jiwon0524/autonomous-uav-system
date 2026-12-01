@@ -21,6 +21,7 @@ pub(crate) struct MockRecord {
     kind: String,
     status: Status,
     recorded_at_ms: u64,
+    requested_at_ms: u64,
     reason: &'static str,
 }
 
@@ -36,6 +37,7 @@ struct ActiveMetadata {
     target: Target,
     request_id: u64,
     kind: String,
+    requested_at_ms: u64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +105,11 @@ impl MockCommands {
             target,
             request_id: request.id,
             kind: request.kind.clone(),
+            requested_at_ms: SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis()
+                .min(u64::MAX as u128) as u64,
         });
         Ok(())
     }
@@ -183,6 +190,7 @@ impl MockCommands {
             kind: meta.kind.clone(),
             status: command.status().clone(),
             recorded_at_ms: 0,
+            requested_at_ms: meta.requested_at_ms,
             reason: "모의 명령 · 실제 PX4 상태 아님",
         })
     }
@@ -265,6 +273,7 @@ impl MockCommands {
                 .unwrap_or_default()
                 .as_millis()
                 .min(u64::MAX as u128) as u64,
+            requested_at_ms: meta.requested_at_ms,
             reason,
         });
     }
