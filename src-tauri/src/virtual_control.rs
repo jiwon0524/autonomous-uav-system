@@ -1125,11 +1125,62 @@ mod journal_tests {
 pub struct VirtualManager {
     inner: Mutex<Runtime>,
     focus_lost: AtomicBool,
+    shutting_down: AtomicBool,
     journal: OnceLock<Journal>,
 }
 impl VirtualManager {
     pub fn mark_focus_lost(&self) {
         self.focus_lost.store(true, Ordering::SeqCst);
+    }
+}
+
+/// Revoke before waiting on the asynchronous writer; never wait indefinitely.
+pub fn shutdown(app: &tauri::AppHandle) {
+    use tauri::Manager as _;
+    let manager = app.state::<VirtualManager>();
+    if manager.shutting_down.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let connection = app.state::<crate::connection::Manager>();
+    let mut queued = true;
+    if let Ok(mut runtime) = manager.inner.lock() {
+        if let Some(command) = runtime.commands.cancel() {
+            if let (Some(ticket), Some(log)) = (runtime.ticket, manager.journal.get()) {
+                queued &= log.send_command(ticket, command).is_ok();
+            }
+        }
+        if let Some(ticket) = runtime.revoke(&connection) {
+            queued &= runtime.save_mock(manager.journal.get()).is_ok();
+            if let Some(log) = manager.journal.get() {
+                queued &= log.send(ticket, "authority_released").is_ok();
+                queued &= log.send(ticket, "virtual_stopped").is_ok();
+            } else {
+                queued = false;
+            }
+        }
+    } else {
+        queued = false;
+    }
+    if let Some(log) = manager.journal.get() {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while log.pending.load(Ordering::SeqCst) != 0 && log.healthy() && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        if queued && log.healthy() && log.pending.load(Ordering::SeqCst) == 0 {
+            queued &= log.send(0, "__mock_shutdown__").is_ok();
+            while log.pending.load(Ordering::SeqCst) != 0
+                && log.healthy()
+                && Instant::now() < deadline
+            {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        }
+        if !queued || !log.healthy() || log.pending.load(Ordering::SeqCst) != 0 {
+            eprintln!("모의 기록 종료 처리 불완전 · 일부 결과 확인 불가");
+        }
+    } else if !queued {
+        eprintln!("모의 기록 종료 처리 불완전 · 일부 결과 확인 불가");
     }
 }
 struct Runtime {
@@ -1364,7 +1415,9 @@ pub fn start_watchdog(app: tauri::AppHandle) {
             .as_ref()
             .map_err(|_| "가상 이벤트 경로 오류".to_string())?;
         let history = store.as_mut().map_err(|e| e.clone())?;
-        if let Some(rows) = &event.mock_snapshot {
+        if event.code == "__mock_shutdown__" {
+            history.finish()
+        } else if let Some(rows) = &event.mock_snapshot {
             history.update(rows)
         } else {
             append_event_at(dir, event)
@@ -1442,6 +1495,9 @@ pub fn virtual_start(
         return Err("활성화된 주 창에서만 가상 제어를 시작할 수 있습니다".into());
     }
     let mut runtime = manager.inner.lock().map_err(|_| "가상 제어 상태 오류")?;
+    if manager.shutting_down.load(Ordering::SeqCst) {
+        return Err("앱 종료 중에는 가상 제어를 시작할 수 없습니다".into());
+    }
     if runtime.ticket.is_some() {
         return Err("기존 가상 세션을 종료하세요".into());
     }
@@ -1516,6 +1572,9 @@ pub fn virtual_input(
         && window.is_focused().ok() == Some(true)
         && window.is_minimized().ok() == Some(false);
     let mut runtime = manager.inner.lock().map_err(|_| "가상 제어 상태 오류")?;
+    if manager.shutting_down.load(Ordering::SeqCst) {
+        return Err("앱 종료 중에는 가상 입력을 사용할 수 없습니다".into());
+    }
     if runtime.ticket != Some(ticket) {
         return Err("가상 세션이 일치하지 않습니다".into());
     }

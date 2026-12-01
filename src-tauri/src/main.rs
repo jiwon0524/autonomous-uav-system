@@ -2,10 +2,10 @@
 mod camera;
 mod companion;
 mod connection;
-#[cfg(all(feature = "simulation", target_os = "linux"))]
-mod managed_sitl;
 #[cfg(all(feature = "simulation", debug_assertions))]
 mod flight_command;
+#[cfg(all(feature = "simulation", target_os = "linux"))]
+mod managed_sitl;
 mod map;
 mod map3d;
 mod missions;
@@ -55,6 +55,9 @@ fn main() {
     #[cfg(all(feature = "simulation", debug_assertions))]
     let builder = builder.on_window_event(|window, event| {
         use tauri::Manager as _;
+        if window.label() == "main" && matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+            virtual_control::shutdown(window.app_handle());
+        }
         if window.label() == "main"
             && matches!(
                 event,
@@ -221,6 +224,14 @@ fn main() {
         connection::replay_guard_required
     ]);
     builder
-        .run(tauri::generate_context!())
-        .expect("failed to start FireScene GCS");
+        .build(tauri::generate_context!())
+        .expect("failed to start FireScene GCS")
+        .run(|app, event| {
+            #[cfg(all(feature = "simulation", debug_assertions))]
+            if matches!(event, tauri::RunEvent::ExitRequested { .. }) {
+                virtual_control::shutdown(app);
+            }
+            #[cfg(not(all(feature = "simulation", debug_assertions)))]
+            let _ = (app, event);
+        });
 }

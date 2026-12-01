@@ -126,6 +126,22 @@ struct VirtualInterlock {
     replay: Option<u64>,
     next: u64,
 }
+#[cfg(all(feature = "simulation", debug_assertions))]
+impl VirtualInterlock {
+    fn next_ticket(&mut self) -> Result<u64, String> {
+        // JS transports numeric tickets exactly only through 2^53-1. A fresh
+        // random start prevents predictable ticket reuse across app restarts.
+        const MAX: u64 = (1_u64 << 53) - 1;
+        if self.next == 0 {
+            let mut bytes = [0_u8; 8];
+            getrandom::fill(&mut bytes).map_err(|_| "가상 세션 난수 오류")?;
+            self.next = u64::from_ne_bytes(bytes) & ((1_u64 << 52) - 1);
+            if self.next == 0 { self.next = 1; }
+        }
+        self.next = self.next.checked_add(1).filter(|n| *n <= MAX).ok_or("가상 세션 번호 소진")?;
+        Ok(self.next)
+    }
+}
 pub struct Manager {
     snapshot: Arc<Mutex<Snapshot>>,
     worker: Mutex<Option<Worker>>,
@@ -177,8 +193,7 @@ impl Manager {
         {
             return Err("연결을 해제한 후 가상 제어를 시작하세요".into());
         }
-        active.next = active.next.checked_add(1).ok_or("가상 세션 번호 소진")?;
-        let ticket = active.next;
+        let ticket = active.next_ticket()?;
         active.active = Some(ticket);
         Ok(ticket)
     }
@@ -201,8 +216,7 @@ impl Manager {
         if state.active.is_some() || state.replay.is_some() {
             return Err("가상 제어 또는 기록 재생이 이미 활성화되어 있습니다".into());
         }
-        state.next = state.next.checked_add(1).ok_or("재생 세션 번호 소진")?;
-        let ticket = state.next;
+        let ticket = state.next_ticket()?;
         state.replay = Some(ticket);
         Ok(ticket)
     }

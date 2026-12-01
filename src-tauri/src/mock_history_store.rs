@@ -22,6 +22,7 @@ pub(crate) struct MockHistoryStore {
     records: Vec<Value>,
     _lock: fs::File,
     warning: Option<String>,
+    marker: Option<PathBuf>,
 }
 impl MockHistoryStore {
     pub(crate) fn open(dir: &Path) -> Result<Self, String> {
@@ -55,7 +56,7 @@ impl MockHistoryStore {
         if interrupted >= 4 {
             return Err("중단된 모의 기록 임시 파일 한도 초과 · 원본 확인 필요".into());
         }
-        let warning = (interrupted > 0).then(|| "이전 기록 저장이 중단되어 일부 결과를 복구하지 못했을 수 있습니다. 임시 파일을 보존했습니다.".to_string());
+        let mut warning = (interrupted > 0).then(|| "이전 기록 저장이 중단되어 일부 결과를 복구하지 못했을 수 있습니다. 임시 파일을 보존했습니다.".to_string());
         let path = dir.join("mock-command-history-v1.json");
         let mut records = if path.exists() {
             let metadata = fs::metadata(&path).map_err(|e| e.to_string())?;
@@ -136,13 +137,39 @@ impl MockHistoryStore {
                 .as_nanos(),
             std::process::id()
         );
+        let marker_path = dir.join("mock-command-history-v1.incomplete");
+        let marker = match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker_path)
+        {
+            Ok(mut f) => {
+                f.write_all(b"mock history run may be incomplete\n")
+                    .and_then(|_| f.sync_all())
+                    .map_err(|e| format!("모의 기록 실행 표식 오류: {e}"))?;
+                Some(marker_path)
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                warning = Some("이전 실행의 기록 저장이 완료되었는지 확인할 수 없습니다. 일부 결과를 복구하지 못했을 수 있습니다.".into());
+                None
+            }
+            Err(e) => return Err(format!("모의 기록 실행 표식 오류: {e}")),
+        };
         Ok(Self {
             path,
             run,
             records,
             _lock: lock,
             warning,
+            marker,
         })
+    }
+    pub(crate) fn finish(&mut self) -> Result<(), String> {
+        if let Some(path) = &self.marker {
+            fs::remove_file(path).map_err(|e| format!("모의 기록 종료 표식 오류: {e}"))?;
+            self.marker = None;
+        }
+        Ok(())
     }
     pub(crate) fn warning(&self) -> Option<String> {
         self.warning.clone()
@@ -245,6 +272,20 @@ impl MockHistoryStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn incomplete_run_marker_survives_restart_until_explicit_review() {
+        let path = dir("incomplete-marker");
+        {
+            let _store = MockHistoryStore::open(&path).unwrap();
+        }
+        {
+            let mut store = MockHistoryStore::open(&path).unwrap();
+            assert!(store.warning().is_some());
+            store.finish().unwrap();
+        }
+        assert!(path.join("mock-command-history-v1.incomplete").exists());
+        let _ = fs::remove_dir_all(path);
+    }
     fn dir(name: &str) -> PathBuf {
         let p = std::env::temp_dir().join(format!(
             "firescene-mock-store-{}-{}-{}",
