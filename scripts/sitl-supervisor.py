@@ -102,6 +102,11 @@ def publish(phase, px4_state='UNKNOWN', gazebo_state='UNKNOWN', connection=None)
         pass
 publish('STARTING')
 try:
+    # The app uses this only to detect loss/replacement of this process; these
+    # environment values are not authentication or control authorization.
+    self_stat = Path('/proc/self/stat').read_text()
+    env['FIRESCENE_SITL_SUPERVISOR_PID'] = str(os.getpid())
+    env['FIRESCENE_SITL_SUPERVISOR_START'] = self_stat[self_stat.rfind(')') + 2:].split()[19]
     server = launch(['python3','-m','http.server','1420','--bind','127.0.0.1','--directory','/tmp/frontend'], '/tmp/frontend.log')
     display = launch(['Xvfb',':99','-screen','0','1920x1080x24'], '/tmp/xvfb.log')
     driver = launch(['/tmp/tauri-driver','--native-driver','/usr/bin/WebKitWebDriver'], '/tmp/driver.log')
