@@ -48,6 +48,50 @@ raise SystemExit(1)
     return result.returncode == 0
 
 
+def diagnostic_status(container, alive, sample=None, age=None):
+    """Bounded diagnostic snapshot, never an identity or control grant."""
+    labels = container.get('Config', {}).get('Labels') or {}
+    run_id = labels.get('org.firescene.sitl.run')
+    running = container.get('State', {}).get('Running') is True
+    status = {'container_id': container.get('Id'), 'run_id': run_id,
+              'container': 'RUNNING' if running else 'EXITED',
+              'manager': 'ON_DEMAND', 'supervisor': 'UNKNOWN' if alive is None else ('RUNNING' if alive else 'EXITED'),
+              'preflight': 'UNKNOWN', 'environment': 'UNKNOWN', 'px4': 'UNKNOWN',
+              'gazebo': 'UNKNOWN', 'connection': None, 'control_authority': 'NONE'}
+    if not running or alive is not True or not run_id or not isinstance(sample, dict):
+        return status
+    if sample.get('run_id') != run_id or not isinstance(age, (int, float)) or not 0 <= age <= 5:
+        return status
+    status['preflight'] = 'PASS' if sample.get('preflight') == 'PASS' else 'UNKNOWN'
+    phase = sample.get('phase')
+    if phase not in ('STARTING', 'RUNNING', 'FAILED', 'STOPPING', 'EXITED'):
+        return status
+    status['environment'] = phase
+    for field in ('px4', 'gazebo'):
+        if sample.get(field) in ('RUNNING', 'STOPPED', 'EXITED'):
+            status[field] = sample[field]
+    connection = sample.get('connection')
+    if phase == 'RUNNING' and status['px4'] == 'RUNNING' and status['gazebo'] == 'RUNNING' and isinstance(connection, dict):
+        session = connection.get('session')
+        if connection.get('source') == 'SIMULATION' and connection.get('phase') == 'CONNECTED' and type(session) is int and session > 0:
+            status['connection'] = {'phase': 'CONNECTED', 'session': session, 'source': 'SIMULATION'}
+        else:
+            status['connection'] = {'phase': connection.get('phase', 'UNKNOWN'), 'session': None, 'source': connection.get('source', 'UNKNOWN')}
+    return status
+
+
+def read_diagnostic(container_id):
+    code = "import json,time; s=json.load(open('/tmp/runtime-status.json')); print(json.dumps({'sample':s,'age':time.monotonic()-s['sample_monotonic']}))"
+    result = call('exec', container_id, 'python3', '-c', code, check=False)
+    if result.returncode:
+        return None, None
+    try:
+        data = json.loads(result.stdout)
+        return data['sample'], data['age']
+    except (ValueError, KeyError, TypeError):
+        return None, None
+
+
 def recover_interrupted(container, evidence_root):
     """Collect available evidence from a manager run with no live supervisor."""
     cid = container.get('Id', '')
@@ -215,7 +259,7 @@ def start(evidence_root):
         preflight(c)
         for source, dest in zip(paths, ['/tmp/firescene-gcs', '/tmp/frontend', '/tmp/tauri-driver', '/tmp/supervisor.py']):
             call('cp', str(source), f"{c['Id']}:{dest}")
-        call('exec', '-d', c['Id'], 'python3', '/tmp/supervisor.py')
+        call('exec', '-d', '-e', f'FIRESCENE_SITL_RUN_ID={run_id}', '-e', 'FIRESCENE_SITL_PREFLIGHT=PASS', c['Id'], 'python3', '/tmp/supervisor.py')
         deadline = time.monotonic() + 180
         while time.monotonic() < deadline:
             failed = call('exec', c['Id'], 'cat', '/tmp/error.json', check=False)
@@ -289,13 +333,19 @@ def main():
     args = parser.parse_args()
     if args.action == 'status':
         c = owned_container()
-        if c is None: print('No owned container.')
+        if c is None: print(json.dumps({'container': 'ABSENT', 'manager': 'ON_DEMAND', 'environment': 'UNKNOWN', 'connection': None, 'control_authority': 'NONE'}))
         else:
             running = c.get('State', {}).get('Running', False)
             labels = c.get('Config', {}).get('Labels') or {}
-            alive = supervisor_alive(c['Id']) if running and labels.get('org.firescene.sitl.run') else None
+            try:
+                alive = supervisor_alive(c['Id']) if running and labels.get('org.firescene.sitl.run') else None
+                sample, age = read_diagnostic(c['Id']) if alive else (None, None)
+            except (RuntimeError, OSError, subprocess.CalledProcessError):
+                alive, sample, age = None, None, None
             finished = call('exec', c['Id'], 'test', '-f', '/tmp/shutdown.json', check=False).returncode == 0 if running and alive is False else False
-            print(json.dumps({'id': c['Id'], 'state': c.get('State', {}), 'supervisor_alive': alive, 'shutdown_complete': finished}, indent=2))
+            status = diagnostic_status(c, alive, sample, age)
+            status['shutdown_complete'] = finished
+            print(json.dumps(status, indent=2))
             if alive is False and not finished: return 1
         return 0
     if args.action == 'start': return start(args.evidence_root)

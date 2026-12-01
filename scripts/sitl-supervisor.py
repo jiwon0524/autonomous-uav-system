@@ -47,6 +47,12 @@ def alive(identity):
     info = processes().get(identity[0])
     return info is not None and info[0] != 'Z' and info[2] == identity[1]
 
+def process_state(pid):
+    info = processes().get(pid)
+    if info is None or info[0] == 'Z': return 'EXITED'
+    if info[0] in ('T', 't'): return 'STOPPED'
+    return 'RUNNING'
+
 def stop_group(p):
     try: os.killpg(p.pid, signal.SIGINT)
     except ProcessLookupError: pass
@@ -64,6 +70,20 @@ def log_has(path, text):
     return Path(path).exists() and text in Path(path).read_text(errors='replace')
 result = {'ready': False}
 px4 = None
+run_id = os.environ.get('FIRESCENE_SITL_RUN_ID', '')
+def publish(phase, px4_state='UNKNOWN', gazebo_state='UNKNOWN', connection=None):
+    # Diagnostic observations only. No assertion here grants control authority.
+    sample = {'run_id': run_id, 'sample_monotonic': time.monotonic(),
+              'phase': phase, 'preflight': os.environ.get('FIRESCENE_SITL_PREFLIGHT', 'UNKNOWN'),
+              'px4': px4_state, 'gazebo': gazebo_state, 'connection': connection}
+    try:
+        temp = Path('/tmp/runtime-status.tmp')
+        temp.write_text(json.dumps(sample))
+        temp.replace('/tmp/runtime-status.json')
+    except OSError:
+        # Diagnostic persistence must never prevent managed cleanup.
+        pass
+publish('STARTING')
 try:
     server = launch(['python3','-m','http.server','1420','--bind','127.0.0.1','--directory','/tmp/frontend'], '/tmp/frontend.log')
     display = launch(['Xvfb',':99','-screen','0','1920x1080x24'], '/tmp/xvfb.log')
@@ -81,9 +101,12 @@ try:
         js("const b=[...document.querySelectorAll('button')].find(e=>e.textContent.trim()===%s);if(b)b.click();return !!b" % json.dumps(label, ensure_ascii=False))
         time.sleep(2)
     js("const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('connect_simulation').then(()=>done('ok')).catch(e=>done(String(e)))", True)
-    def received():
+    def read_connection():
         state=js("const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('connection_status').then(done).catch(e=>done({error:String(e)}))",True)
         Path('/tmp/status.json').write_text(json.dumps(state,ensure_ascii=False,indent=2))
+        return state
+    def received():
+        state=read_connection()
         names={x.get('name') for x in state.get('telemetry',{}).get('inspector',[]) if x.get('status')=='LIVE'}
         return state.get('phase')=='CONNECTED' and 'HEARTBEAT' in names and bool(names & {'SYS_STATUS','ATTITUDE','GLOBAL_POSITION_INT'})
     wait_for(received, 45, 'FireScene telemetry')
@@ -93,15 +116,26 @@ try:
     result['ready'] = True
     Path('/tmp/ready.json').write_text(json.dumps(result))
     while True:
-        if any(p.poll() is not None for p in children): raise RuntimeError('managed process exited unexpectedly')
-        if not alive(gazebo): raise RuntimeError('Gazebo exited unexpectedly')
+        px4_running = px4.poll() is None
+        gazebo_running = alive(gazebo)
+        if not px4_running or not gazebo_running or any(p.poll() is not None for p in children):
+            publish('FAILED', 'RUNNING' if px4_running else 'EXITED', 'RUNNING' if gazebo_running else 'EXITED')
+            raise RuntimeError('managed process exited unexpectedly')
         if not alive(app): raise RuntimeError('FireScene exited unexpectedly')
-        if Path('/tmp/stop-request').exists(): break
+        if Path('/tmp/stop-request').exists():
+            publish('STOPPING', 'RUNNING', 'RUNNING')
+            break
+        state = read_connection()
+        session = state.get('safety', {}).get('session')
+        connection = {'phase': state.get('phase', 'UNKNOWN'), 'source': state.get('source', 'UNKNOWN'),
+                      'session': session if isinstance(session, int) and session > 0 else None}
+        publish('RUNNING', process_state(px4.pid), process_state(gazebo[0]), connection)
         time.sleep(1)
 except Exception as exc:
     result['error'] = str(exc)
     Path('/tmp/error.json').write_text(json.dumps(result))
 finally:
+    publish('STOPPING')
     # Close GUI before simulator, then allow PX4 to flush ULog before Gazebo.
     result['remaining_groups'] = {}
     for p in reversed(children):
@@ -123,3 +157,4 @@ finally:
     Path('/tmp/gazebo.log').write_text('Gazebo output is included in px4.log\n')
     Path('/tmp/firescene.log').write_text(Path('/tmp/driver.log').read_text(errors='replace') if Path('/tmp/driver.log').exists() else '')
     Path('/tmp/shutdown.json').write_text(json.dumps(result,indent=2))
+    publish('EXITED')
