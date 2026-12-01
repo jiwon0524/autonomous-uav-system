@@ -207,6 +207,27 @@ impl Manager {
         }
         false
     }
+    /// Validates the existing offline-only virtual claim, not a SITL identity.
+    #[cfg(all(feature = "simulation", debug_assertions))]
+    pub(crate) fn virtual_claim_is_current(&self, ticket: u64) -> bool {
+        let Ok(active) = self.virtual_interlock.lock() else {
+            return false;
+        };
+        if active.active != Some(ticket) || active.replay.is_some() {
+            return false;
+        }
+        let Ok(worker) = self.worker.lock() else {
+            return false;
+        };
+        let Ok(snapshot) = self.snapshot.lock() else {
+            return false;
+        };
+        !worker.as_ref().is_some_and(|w| !w.handle.is_finished())
+            && snapshot.source == "OFFLINE"
+            && matches!(snapshot.phase, Phase::Disconnected | Phase::PortDetected)
+            && snapshot.port.is_none()
+            && snapshot.vehicle.is_none()
+    }
     #[cfg(all(feature = "simulation", debug_assertions))]
     pub(crate) fn claim_replay(&self) -> Result<u64, String> {
         let mut state = self
@@ -1192,6 +1213,31 @@ mod tests {
     }
     use super::*;
     use std::{ffi::CStr, fs::File, io::Write, os::fd::FromRawFd};
+    #[cfg(all(feature = "simulation", debug_assertions))]
+    #[test]
+    fn current_virtual_claim_requires_unchanged_offline_connection_state() {
+        let manager = Manager::default();
+        let ticket = manager.claim_virtual().unwrap();
+        assert!(manager.virtual_claim_is_current(ticket));
+        {
+            let mut s = manager.snapshot.lock().unwrap();
+            s.source = "SIMULATION".into();
+        }
+        assert!(!manager.virtual_claim_is_current(ticket));
+        {
+            let mut s = manager.snapshot.lock().unwrap();
+            s.source = "OFFLINE".into();
+            s.phase = Phase::ConnectionLost;
+        }
+        assert!(!manager.virtual_claim_is_current(ticket));
+        {
+            let mut s = manager.snapshot.lock().unwrap();
+            s.phase = Phase::Disconnected;
+            s.port = Some("127.0.0.1:14540".into());
+        }
+        assert!(!manager.virtual_claim_is_current(ticket));
+        assert!(manager.release_virtual(ticket));
+    }
     #[cfg(all(feature = "simulation", debug_assertions))]
     #[test]
     fn virtual_claim_blocks_all_connection_starts_and_existing_link_blocks_claim() {

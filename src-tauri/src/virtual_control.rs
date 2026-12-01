@@ -671,6 +671,107 @@ mod journal_tests {
         }
     }
     #[test]
+    fn lost_virtual_binding_revokes_ack_and_preserves_new_replay_claim() {
+        use crate::flight_command::{Request, Status};
+        use crate::mock_commands::Target;
+        use crate::sitl_contract::{Observation, ObservationValue, SessionId};
+        let manager = VirtualManager::default();
+        manager
+            .journal
+            .set(Journal::new(16, |_| Ok(())))
+            .ok()
+            .unwrap();
+        let connection = crate::connection::Manager::default();
+        let ticket = connection.claim_virtual().unwrap();
+        let now = Instant::now();
+        let target = Target {
+            system: 42,
+            component: 1,
+        };
+        {
+            let mut r = manager.inner.lock().unwrap();
+            let session = r.model.start();
+            assert!(r.model.acquire(session));
+            assert!(r.model.input_ordered(session, 0, Axes::default(), now));
+            r.ticket = Some(ticket);
+            r.mock_commands.begin(SessionId(ticket), target).unwrap();
+            r.mock_commands
+                .request(
+                    SessionId(ticket),
+                    target,
+                    &Request {
+                        id: 1,
+                        kind: "ARM".into(),
+                        mode: None,
+                    },
+                    now,
+                    Duration::from_secs(5),
+                )
+                .unwrap();
+            r.mock_commands.ack(
+                SessionId(ticket),
+                target,
+                1,
+                true,
+                now + Duration::from_millis(1),
+            );
+        }
+        assert!(connection.virtual_claim_is_current(ticket));
+        assert!(connection.release_virtual(ticket));
+        let replay = connection.claim_replay().unwrap();
+        assert!(!connection.virtual_claim_is_current(ticket));
+        watchdog_tick(&manager, &connection);
+        let mut r = manager.inner.lock().unwrap();
+        assert!(r.ticket.is_none());
+        assert_eq!(r.model.authority(), Authority::Offline);
+        assert_eq!(r.mock_commands.status(), Some(&Status::OutcomeUnknown));
+        r.mock_commands.observe(
+            target,
+            &Observation {
+                session: SessionId(ticket),
+                received: now + Duration::from_millis(2),
+                value: ObservationValue::Armed(true),
+            },
+            now + Duration::from_millis(2),
+        );
+        assert_eq!(r.mock_commands.status(), Some(&Status::OutcomeUnknown));
+        assert_eq!(r.mock_commands.history().len(), 1);
+        drop(r);
+        assert!(connection.release_replay(replay));
+        let newer = connection.claim_virtual().unwrap();
+        assert!(!connection.release_virtual(ticket));
+        assert!(connection.virtual_claim_is_current(newer));
+        assert!(connection.release_virtual(newer));
+    }
+
+    #[test]
+    fn stale_runtime_cannot_revoke_new_virtual_claim() {
+        let manager = VirtualManager::default();
+        manager
+            .journal
+            .set(Journal::new(16, |_| Ok(())))
+            .ok()
+            .unwrap();
+        let connection = crate::connection::Manager::default();
+        let old = connection.claim_virtual().unwrap();
+        {
+            let mut r = manager.inner.lock().unwrap();
+            let model_session = r.model.start();
+            assert!(r.model.acquire(model_session));
+            assert!(r
+                .model
+                .input_ordered(model_session, 0, Axes::default(), Instant::now()));
+            r.ticket = Some(old);
+        }
+        assert!(connection.release_virtual(old));
+        let new = connection.claim_virtual().unwrap();
+        watchdog_tick(&manager, &connection);
+        assert!(manager.inner.lock().unwrap().ticket.is_none());
+        assert!(connection.virtual_claim_is_current(new));
+        assert!(connection.release_virtual(new));
+    }
+
+    #[test]
     fn mock_response_racing_virtual_release_and_replay_claim_stays_scoped() {
         use crate::flight_command::{Request, Status};
         use crate::mock_commands::Target;
@@ -1242,15 +1343,39 @@ impl Runtime {
     // Called with the runtime mutex held, including by stop and watchdog.
     // Invalidating the model precedes releasing the ticket and any disk I/O.
     fn revoke(&mut self, connection: &crate::connection::Manager) -> Option<u64> {
-        let ticket = self.ticket?;
+        let ticket = self.ticket.take()?;
         self.model.stop();
         self.commands.neutralize();
         self.mock_commands.revoke();
-        if !connection.release_virtual(ticket) {
-            return None;
-        }
-        self.ticket = None;
+        // A stale runtime must never release a newer claim, but it must still
+        // discard its own authority and command state if the claim is gone.
+        let _ = connection.release_virtual(ticket);
         Some(ticket)
+    }
+
+    fn revoke_with_reason(
+        &mut self,
+        connection: &crate::connection::Manager,
+        journal: Option<&Journal>,
+        reason: &str,
+    ) {
+        let had_fault = self.simulated_fault;
+        if let Some(command) = self.commands.cancel() {
+            if let (Some(ticket), Some(log)) = (self.ticket, journal) {
+                let _ = log.send_command(ticket, command);
+            }
+        }
+        if let Some(ticket) = self.revoke(connection) {
+            let _ = self.save_mock(journal);
+            if let Some(log) = journal {
+                let _ = log.send(ticket, reason);
+                if had_fault {
+                    let _ = log.send(ticket, "simulated_warning_ended");
+                }
+                let _ = log.send(ticket, "authority_released");
+                let _ = log.send(ticket, "virtual_stopped");
+            }
+        }
     }
 
     fn save_mock(&mut self, journal: Option<&Journal>) -> Result<(), String> {
@@ -1441,11 +1566,18 @@ fn watchdog_tick(manager: &VirtualManager, connection: &crate::connection::Manag
     if runtime.ticket.is_none() {
         return;
     }
-    runtime.mock_commands.tick(Instant::now());
-    let _ = runtime.save_mock(manager.journal.get());
+    let binding_valid = runtime
+        .ticket
+        .is_some_and(|ticket| connection.virtual_claim_is_current(ticket));
+    if binding_valid {
+        runtime.mock_commands.tick(Instant::now());
+        let _ = runtime.save_mock(manager.journal.get());
+    }
     // Never synchronously query the GUI thread here: a hung webview must
     // not prevent lease expiry. Window events provide an early signal.
-    let reason = if manager.journal.get().is_none_or(|j| !j.healthy()) {
+    let reason = if !binding_valid {
+        Some("virtual_binding_lost")
+    } else if manager.journal.get().is_none_or(|j| !j.healthy()) {
         Some("journal_error")
     } else if manager.focus_lost.load(Ordering::SeqCst) {
         Some("focus_lost")
@@ -1460,25 +1592,7 @@ fn watchdog_tick(manager: &VirtualManager, connection: &crate::connection::Manag
         if reason == "journal_error" {
             runtime.mock_history_error = Some("기록 저장 오류 또는 기록 누락 가능".into());
         }
-        let had_fault = runtime.simulated_fault;
-        if let Some(command) = runtime.commands.cancel() {
-            if let (Some(ticket), Some(log)) = (runtime.ticket, manager.journal.get()) {
-                let _ = log.send_command(ticket, command);
-            }
-        }
-        if let Some(ticket) = runtime.revoke(connection) {
-            let _ = runtime.save_mock(manager.journal.get());
-            // No new session can start until the runtime lock is released.
-            // Logging failure must never undo the already completed revoke.
-            if let Some(log) = manager.journal.get() {
-                let _ = log.send(ticket, reason);
-                if had_fault {
-                    let _ = log.send(ticket, "simulated_warning_ended");
-                }
-                let _ = log.send(ticket, "authority_released");
-                let _ = log.send(ticket, "virtual_stopped");
-            }
-        }
+        runtime.revoke_with_reason(connection, manager.journal.get(), reason);
     }
 }
 #[tauri::command]
@@ -1507,6 +1621,10 @@ pub fn virtual_start(
     }
     manager.focus_lost.store(false, Ordering::SeqCst);
     let ticket = connection.claim_virtual()?;
+    if !connection.virtual_claim_is_current(ticket) {
+        connection.release_virtual(ticket);
+        return Err("가상 연결 상태를 확인할 수 없습니다".into());
+    }
     let session = runtime.model.start();
     if !runtime.model.acquire(session)
         || !runtime
@@ -1559,6 +1677,7 @@ pub fn virtual_start(
 pub fn virtual_input(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
+    connection: tauri::State<'_, crate::connection::Manager>,
     manager: tauri::State<'_, VirtualManager>,
     ticket: u64,
     sequence: u64,
@@ -1577,6 +1696,10 @@ pub fn virtual_input(
     }
     if runtime.ticket != Some(ticket) {
         return Err("가상 세션이 일치하지 않습니다".into());
+    }
+    if !connection.virtual_claim_is_current(ticket) {
+        runtime.revoke_with_reason(&connection, manager.journal.get(), "virtual_binding_lost");
+        return Err("가상 연결 권한이 만료되었습니다".into());
     }
     if manager.journal.get().is_none_or(|j| !j.healthy()) {
         runtime.mock_history_error = Some("기록 저장 오류 또는 기록 누락 가능".into());
