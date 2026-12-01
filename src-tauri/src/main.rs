@@ -2,6 +2,8 @@
 mod camera;
 mod companion;
 mod connection;
+#[cfg(all(feature = "simulation", target_os = "linux"))]
+mod managed_sitl;
 #[cfg(all(feature = "simulation", debug_assertions))]
 mod flight_command;
 mod map;

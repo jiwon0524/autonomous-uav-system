@@ -877,6 +877,12 @@ fn receive<R: Read>(
     wait_timeout: Duration,
     loss_timeout: Duration,
 ) {
+    #[cfg(all(feature = "simulation", target_os = "linux"))]
+    let managed_guard = if shared.lock().unwrap().source == "SIMULATION" {
+        crate::managed_sitl::Guard::from_environment()
+    } else {
+        None
+    };
     let started = Instant::now();
     let mut last = None;
     let mut last_assessment = Instant::now();
@@ -890,6 +896,18 @@ fn receive<R: Read>(
     });
     loop {
         if cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        #[cfg(all(feature = "simulation", target_os = "linux"))]
+        if managed_guard.as_ref().is_some_and(|guard| !guard.valid()) {
+            let mut s = shared.lock().unwrap();
+            s.phase = Phase::ConnectionLost;
+            s.vehicle = None;
+            s.last_heartbeat_ms = None;
+            s.store = Default::default();
+            s.diagnostics.error_stage = Some("MANAGED_ENVIRONMENT_LOST".into());
+            s.error = Some("관리된 실행 환경을 확인할 수 없습니다".into());
+            assess(&mut s);
             break;
         }
         reader.get_mut().remaining = 4096;

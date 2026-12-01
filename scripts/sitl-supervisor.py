@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Runs only inside the manager's isolated container."""
-import json, os, signal, subprocess, time, urllib.request
+import json, os, signal, subprocess, threading, time, urllib.request
 from pathlib import Path
 
 os.makedirs('/tmp/home', exist_ok=True)
@@ -71,6 +71,23 @@ def log_has(path, text):
 result = {'ready': False}
 px4 = None
 run_id = os.environ.get('FIRESCENE_SITL_RUN_ID', '')
+lease_stop = threading.Event()
+lease_thread = None
+def write_lease(healthy):
+    try:
+        temp = Path('/tmp/firescene-managed-lease.tmp')
+        temp.write_text(json.dumps({'run_id': run_id, 'monotonic': time.monotonic(), 'healthy': healthy}))
+        temp.replace('/tmp/firescene-managed-lease.json')
+    except OSError:
+        pass  # a missing or expired lease is rejected by the receiver
+def lease_loop(px4_process, gazebo_identity):
+    while not lease_stop.is_set():
+        healthy = (bool(run_id) and px4_process.poll() is None and
+                   process_state(px4_process.pid) == 'RUNNING' and alive(gazebo_identity) and
+                   process_state(gazebo_identity[0]) == 'RUNNING')
+        write_lease(healthy)
+        if not healthy: return
+        lease_stop.wait(0.5)
 def publish(phase, px4_state='UNKNOWN', gazebo_state='UNKNOWN', connection=None):
     # Diagnostic observations only. No assertion here grants control authority.
     sample = {'run_id': run_id, 'sample_monotonic': time.monotonic(),
@@ -93,7 +110,12 @@ try:
     if px4.poll() is not None: raise RuntimeError('PX4 exited during startup')
     wait_for(lambda: log_has('/tmp/px4.log','x500_0') and log_has('/tmp/px4.log','gz_bridge'), 30, 'x500 and bridge')
     time.sleep(3)
+    gazebo = find_process(b'gz sim ', px4.pid)
+    write_lease(bool(run_id) and px4.poll() is None and alive(gazebo))
+    lease_thread = threading.Thread(target=lease_loop, args=(px4, gazebo), daemon=True)
+    lease_thread.start()
     sid = request('POST','/session',{'capabilities':{'alwaysMatch':{'browserName':'wry','tauri:options':{'application':'/tmp/firescene-gcs'}}}})['sessionId']
+    Path('/tmp/webdriver-session').write_text(sid)
     def js(script, asynchronous=False):
         return request('POST','/session/'+sid+'/execute/'+('async' if asynchronous else 'sync'),{'script':script,'args':[]})
     time.sleep(10)
@@ -110,7 +132,6 @@ try:
         names={x.get('name') for x in state.get('telemetry',{}).get('inspector',[]) if x.get('status')=='LIVE'}
         return state.get('phase')=='CONNECTED' and 'HEARTBEAT' in names and bool(names & {'SYS_STATUS','ATTITUDE','GLOBAL_POSITION_INT'})
     wait_for(received, 45, 'FireScene telemetry')
-    gazebo = find_process(b'gz sim ', px4.pid)
     app = find_process(b'/tmp/firescene-gcs', driver.pid)
     result['processes'] = {'gazebo': gazebo[0], 'firescene': app[0], 'groups': [p.pid for p in children]}
     result['ready'] = True
@@ -120,6 +141,19 @@ try:
         gazebo_running = alive(gazebo)
         if not px4_running or not gazebo_running or any(p.poll() is not None for p in children):
             publish('FAILED', 'RUNNING' if px4_running else 'EXITED', 'RUNNING' if gazebo_running else 'EXITED')
+            lease_stop.set()
+            if lease_thread is not None: lease_thread.join()
+            write_lease(False)
+            # Capture the app's own transition, when its existing WebDriver remains available.
+            try:
+                def disconnected():
+                    state = read_connection()
+                    if state.get('phase') != 'CONNECTION_LOST': return False
+                    Path('/tmp/lifecycle-disconnect.json').write_text(json.dumps(state, ensure_ascii=False, indent=2))
+                    return True
+                wait_for(disconnected, 4, 'application lifecycle invalidation')
+            except Exception:
+                pass  # cleanup must proceed even when the app is unavailable
             raise RuntimeError('managed process exited unexpectedly')
         if not alive(app): raise RuntimeError('FireScene exited unexpectedly')
         if Path('/tmp/stop-request').exists():
@@ -135,6 +169,9 @@ except Exception as exc:
     result['error'] = str(exc)
     Path('/tmp/error.json').write_text(json.dumps(result))
 finally:
+    lease_stop.set()
+    if lease_thread is not None: lease_thread.join()
+    write_lease(False)
     publish('STOPPING')
     # Close GUI before simulator, then allow PX4 to flush ULog before Gazebo.
     result['remaining_groups'] = {}
