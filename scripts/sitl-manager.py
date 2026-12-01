@@ -40,6 +40,9 @@ def recover(evidence_root):
     if container is None:
         print('No owned stale container found.')
         return 0
+    if container.get('State', {}).get('Running') and call('exec', container['Id'], 'test', '-f', '/tmp/ready.json', check=False).returncode == 0:
+        print('Ready supervisor found; recovering through controlled stop and final log collection.')
+        return stop(evidence_root)
     image_id = container.get('Id', '')
     if not image_id or any(c not in '0123456789abcdef' for c in image_id):
         raise RuntimeError('invalid immutable container ID')
@@ -63,15 +66,16 @@ def recover(evidence_root):
     if logs.returncode:
         failures.append('ULog copy: ' + logs.stderr.strip())
     (run_dir / 'collection.json').write_text(json.dumps({'container_id': image_id, 'errors': failures}, indent=2) + '\n')
-    stop = call('stop', '--time', '10', image_id, check=False)
-    if stop.returncode:
-        raise RuntimeError(f'container stop failed; container retained; evidence {run_dir}: {stop.stderr.strip()}')
+    # Stopping destroys tmpfs; retain a running container when any copy failed.
+    if failures:
+        raise RuntimeError(f'log collection incomplete; container retained for recovery; evidence {run_dir}: {failures}')
+    stopped = call('stop', '--time', '10', image_id, check=False)
+    if stopped.returncode:
+        raise RuntimeError(f'container stop failed; container retained; evidence {run_dir}: {stopped.stderr.strip()}')
     # Reinspect by immutable ID and require stopped state before removing.
     state = json.loads(call('inspect', image_id).stdout)[0].get('State', {})
     if state.get('Running'):
         raise RuntimeError(f'container still running; retained; evidence {run_dir}')
-    if failures:
-        raise RuntimeError(f'log collection incomplete; stopped container retained for recovery; evidence {run_dir}: {failures}')
     removed = call('rm', image_id, check=False)
     if removed.returncode:
         raise RuntimeError(f'container removal failed; retained; evidence {run_dir}: {removed.stderr.strip()}')
@@ -157,6 +161,8 @@ def stop(evidence_root):
     else: raise RuntimeError('supervisor did not finish; container retained for recover')
     shutdown = json.loads(result.stdout)
     print('Shutdown:', json.dumps(shutdown))
+    if shutdown.get('remaining_groups'):
+        raise RuntimeError('managed process groups remain; container retained for recover: '+str(shutdown['remaining_groups']))
     if shutdown.get('px4_exit_before_group_cleanup') is None:
         raise RuntimeError('PX4 did not exit gracefully; container retained for recover')
     root = Path(evidence_root).expanduser().resolve(strict=True)
@@ -167,6 +173,11 @@ def stop(evidence_root):
     for name, source in [('px4.log','/tmp/px4.log'),('gazebo.log','/tmp/gazebo.log'),('firescene.log','/tmp/firescene.log'),('status.json','/tmp/status.json'),('ulog','/tmp/work/log')]:
         result = call('cp', f'{cid}:{source}', str(run_dir / name), check=False)
         if result.returncode: failures.append(name+': '+result.stderr.strip())
+    ulogs = list((run_dir / 'ulog').rglob('*.ulg')) if (run_dir / 'ulog').exists() else []
+    if not ulogs or not all(path.is_file() and path.stat().st_size > 0 for path in ulogs):
+        failures.append('ULog missing or empty')
+    if shutdown.get('px4_exit') == 0 and (run_dir / 'px4.log').exists() and 'Exiting NOW.' not in (run_dir / 'px4.log').read_text(errors='replace'):
+        failures.append('PX4 shutdown log marker missing')
     output=call('logs', cid, check=False)
     (run_dir/'container.log').write_text(output.stdout+output.stderr)
     if output.returncode: failures.append('container logs')
@@ -186,7 +197,7 @@ def stop(evidence_root):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('action', choices=['start', 'status', 'stop', 'recover'])
-    parser.add_argument('--evidence-root', default='/tmp')
+    parser.add_argument('--evidence-root', default=str(Path.home() / 'FireScene-evidence/phase7'), help='existing evidence directory (default: ~/FireScene-evidence/phase7)')
     args = parser.parse_args()
     if args.action == 'status':
         c = owned_container()

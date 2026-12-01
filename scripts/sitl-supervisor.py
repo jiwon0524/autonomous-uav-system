@@ -24,12 +24,42 @@ def wait_for(test, timeout, label):
         if test(): return
         time.sleep(.5)
     raise RuntimeError(label+' timed out')
+def processes():
+    found = {}
+    for entry in Path('/proc').iterdir():
+        if not entry.name.isdigit(): continue
+        try:
+            stat = (entry / 'stat').read_text()
+            fields = stat[stat.rfind(')') + 2:].split()
+            found[int(entry.name)] = (fields[0], int(fields[2]), fields[19], (entry / 'cmdline').read_bytes())
+        except (FileNotFoundError, ProcessLookupError):
+            continue
+    return found
+
+def find_process(prefix, group):
+    matches = [(pid, info[2]) for pid, info in processes().items()
+               if info[1] == group and info[0] != 'Z' and info[3].startswith(prefix)]
+    if len(matches) != 1:
+        raise RuntimeError(f'expected one {prefix!r} process in group {group}, got {len(matches)}')
+    return matches[0]
+
+def alive(identity):
+    info = processes().get(identity[0])
+    return info is not None and info[0] != 'Z' and info[2] == identity[1]
+
 def stop_group(p):
     try: os.killpg(p.pid, signal.SIGINT)
     except ProcessLookupError: pass
     try: p.wait(timeout=15)
     except subprocess.TimeoutExpired:
         os.killpg(p.pid, signal.SIGKILL); p.wait()
+    # Waiting for the leader does not reap or prove exit of its descendants.
+    deadline = time.monotonic() + 10
+    while time.monotonic() < deadline:
+        members = {pid: info[0] for pid, info in processes().items() if info[1] == p.pid}
+        if not members: return []
+        time.sleep(.2)
+    return [f'{pid}:{state}' for pid, state in members.items()]
 def log_has(path, text):
     return Path(path).exists() and text in Path(path).read_text(errors='replace')
 result = {'ready': False}
@@ -57,18 +87,27 @@ try:
         names={x.get('name') for x in state.get('telemetry',{}).get('inspector',[]) if x.get('status')=='LIVE'}
         return state.get('phase')=='CONNECTED' and 'HEARTBEAT' in names and bool(names & {'SYS_STATUS','ATTITUDE','GLOBAL_POSITION_INT'})
     wait_for(received, 45, 'FireScene telemetry')
+    gazebo = find_process(b'gz sim ', px4.pid)
+    app = find_process(b'/tmp/firescene-gcs', driver.pid)
+    result['processes'] = {'gazebo': gazebo[0], 'firescene': app[0], 'groups': [p.pid for p in children]}
     result['ready'] = True
     Path('/tmp/ready.json').write_text(json.dumps(result))
-    while not Path('/tmp/stop-request').exists():
+    while True:
         if any(p.poll() is not None for p in children): raise RuntimeError('managed process exited unexpectedly')
+        if not alive(gazebo): raise RuntimeError('Gazebo exited unexpectedly')
+        if not alive(app): raise RuntimeError('FireScene exited unexpectedly')
+        if Path('/tmp/stop-request').exists(): break
         time.sleep(1)
 except Exception as exc:
     result['error'] = str(exc)
     Path('/tmp/error.json').write_text(json.dumps(result))
 finally:
     # Close GUI before simulator, then allow PX4 to flush ULog before Gazebo.
+    result['remaining_groups'] = {}
     for p in reversed(children):
-        if p is not px4: stop_group(p)
+        if p is not px4:
+            members = stop_group(p)
+            if members: result['remaining_groups'][str(p.pid)] = members
     if px4 and px4.poll() is None:
         try:
             shutdown=subprocess.run(['/opt/firescene-assets/bin/px4-shutdown'],env=env,capture_output=True,text=True,timeout=15)
@@ -78,7 +117,8 @@ finally:
         except (subprocess.TimeoutExpired, OSError) as exc: result['shutdown_error']=str(exc)
     if px4:
         result['px4_exit_before_group_cleanup']=px4.poll()
-        stop_group(px4)
+        members = stop_group(px4)
+        if members: result['remaining_groups'][str(px4.pid)] = members
         result['px4_exit']=px4.returncode
     Path('/tmp/gazebo.log').write_text('Gazebo output is included in px4.log\n')
     Path('/tmp/firescene.log').write_text(Path('/tmp/driver.log').read_text(errors='replace') if Path('/tmp/driver.log').exists() else '')

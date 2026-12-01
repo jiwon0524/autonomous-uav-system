@@ -33,7 +33,7 @@ class RecoveryTest(unittest.TestCase):
             self.assertIsNone(manager.owned_container())
             self.assertEqual(call.call_count, 1)
 
-    def test_incomplete_collection_stops_but_does_not_remove(self):
+    def test_incomplete_collection_does_not_stop_or_remove(self):
         identifier = 'b' * 64
         container = {'Id': identifier, 'Name': '/firescene-sitl-eval', 'Config': {'Labels': {manager.LABEL_KEY: manager.LABEL_VALUE}}}
         invoked = []
@@ -44,10 +44,9 @@ class RecoveryTest(unittest.TestCase):
             if args[0] == 'inspect': return result(json.dumps([{'State': {'Running': False}}]))
             return result()
         with tempfile.TemporaryDirectory() as root, patch.object(manager, 'call', side_effect=fake), patch.object(manager, 'owned_container', return_value=container):
-            with self.assertRaisesRegex(RuntimeError, 'stopped container retained'):
+            with self.assertRaisesRegex(RuntimeError, 'container retained'):
                 manager.recover(root)
-            self.assertTrue(any(args[0] == 'stop' for args in invoked))
-            self.assertFalse(any(args[0] == 'rm' for args in invoked))
+            self.assertFalse(any(args[0] in ('stop', 'rm') for args in invoked))
             self.assertTrue(list(Path(root).glob('firescene-recovery-*/collection.json')))
 
     def test_preflight_rejects_host_network_before_exec(self):
@@ -62,6 +61,29 @@ class RecoveryTest(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'already exists'):
                 manager.start('/tmp')
             self.assertFalse(any(args.args[0] == 'run' for args in call.call_args_list))
+
+    def test_recover_delegates_running_ready_supervisor_to_stop(self):
+        container = {'Id': 'a' * 64, 'State': {'Running': True}}
+        with patch.object(manager, 'call', side_effect=[result('true\n'), result()]), patch.object(manager, 'owned_container', return_value=container), patch.object(manager, 'stop', return_value=0) as stop:
+            self.assertEqual(manager.recover('/evidence'), 0)
+            stop.assert_called_once_with('/evidence')
+
+    def test_stop_retains_container_when_ulog_copy_is_empty(self):
+        container = {'Id': 'c' * 64}
+        shutdown = {'px4_exit_before_group_cleanup': 0, 'px4_exit': 0, 'remaining_groups': {}}
+        invoked = []
+        def fake(*args, **kwargs):
+            invoked.append(args)
+            if args[0] == 'info': return result('true\n')
+            if args[:2] == ('exec', container['Id']) and args[2:4] == ('cat', '/tmp/shutdown.json'):
+                return result(json.dumps(shutdown))
+            return result()
+        with tempfile.TemporaryDirectory() as root, patch.object(manager, 'call', side_effect=fake), patch.object(manager, 'owned_container', return_value=container):
+            with self.assertRaisesRegex(RuntimeError, 'ULog missing or empty'):
+                manager.stop(root)
+            self.assertFalse(any(args[0] in ('stop', 'rm') for args in invoked))
+            record = next(Path(root).glob('firescene-run-*/collection.json'))
+            self.assertIn('ULog missing or empty', record.read_text())
 
     def test_stop_failure_retains_container_and_evidence(self):
         identifier = 'a' * 64
