@@ -9,6 +9,7 @@ import tempfile
 import time
 import uuid
 import os
+import hashlib
 
 NAME = 'firescene-sitl-eval'
 LABEL_KEY = 'org.firescene.sitl.owner'
@@ -90,6 +91,61 @@ def read_diagnostic(container_id):
         return data['sample'], data['age']
     except (ValueError, KeyError, TypeError):
         return None, None
+
+
+def archive_stopped(evidence_root, prior_evidence):
+    """Preserve an incomplete stopped container and its verified evidence; never delete it."""
+    if call('info', '--format', '{{.Host.Security.Rootless}}').stdout.strip() != 'true':
+        raise RuntimeError('rootless Podman is required')
+    c = owned_container()
+    if c is None or c.get('State', {}).get('Running') is not False or c.get('State', {}).get('Status') != 'exited':
+        raise RuntimeError('an owned, exited container is required')
+    cid = c.get('Id', '')
+    labels = c.get('Config', {}).get('Labels') or {}
+    if len(cid) != 64 or any(ch not in '0123456789abcdef' for ch in cid) or not labels.get('org.firescene.sitl.run'):
+        raise RuntimeError('invalid immutable container or run ID')
+    prior = Path(prior_evidence).expanduser().resolve(strict=True)
+    manifest = prior / 'SHA256SUMS.txt'
+    verified = set()
+    for line in manifest.read_text().splitlines():
+        if line.startswith('SYMLINK '):
+            raise RuntimeError('symlink entries are not accepted for archival evidence')
+        digest, rel = line.split('  ', 1)
+        path = (prior / rel).resolve(strict=True)
+        if prior not in path.parents or not path.is_file() or hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+            raise RuntimeError('prior evidence manifest mismatch')
+        verified.add(rel)
+    matches = []
+    for rel in verified:
+        if rel.endswith('/collection.json'):
+            data = json.loads((prior / rel).read_text())
+            if data.get('container_id') == cid and data.get('errors'):
+                matches.append(rel)
+    if not matches:
+        raise RuntimeError('verified incomplete recovery record for this container is required')
+    root = Path(evidence_root).expanduser().resolve(strict=True)
+    run_dir = Path(tempfile.mkdtemp(prefix='firescene-archive-', dir=root))
+    (run_dir / 'container-inspect.json').write_text(json.dumps(c, indent=2)+'\n')
+    logs = call('logs', cid, check=False)
+    if logs.returncode: raise RuntimeError(f'container logs unavailable; retained: {run_dir}')
+    (run_dir / 'container.log').write_text(logs.stdout + logs.stderr)
+    archive_name = 'firescene-sitl-preserved-' + uuid.uuid4().hex
+    record = {'container_id': cid, 'original_name': NAME, 'preserved_name': archive_name,
+              'run_id': labels['org.firescene.sitl.run'], 'prior_evidence': str(prior),
+              'verified_incomplete_recovery': matches, 'missing_tmpfs_not_recovered': True,
+              'removed': False, 'renamed': False}
+    (run_dir / 'archive.json').write_text(json.dumps(record, indent=2)+'\n')
+    # Rename keeps the exact immutable container, layers and metadata intact.
+    call('rename', cid, archive_name)
+    record['renamed'] = True
+    (run_dir / 'archive.json').write_text(json.dumps(record, indent=2)+'\n')
+    archived = json.loads(call('inspect', cid).stdout)
+    if len(archived) != 1 or archived[0].get('Name', '').lstrip('/') != archive_name or archived[0].get('State', {}).get('Running') is not False:
+        raise RuntimeError(f'archive verification failed; inspect immutable ID {cid}; evidence {run_dir}')
+    if owned_container() is not None:
+        raise RuntimeError(f'original name still occupied; evidence {run_dir}')
+    print(f'Preserved stopped container {cid} as {archive_name}; incomplete evidence: {run_dir}')
+    return 0
 
 
 def recover_interrupted(container, evidence_root):
@@ -328,8 +384,9 @@ def stop(evidence_root):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['start', 'status', 'stop', 'recover'])
+    parser.add_argument('action', choices=['start', 'status', 'stop', 'recover', 'archive-stopped'])
     parser.add_argument('--evidence-root', default=str(Path.home() / 'FireScene-evidence/phase7'), help='existing evidence directory (default: ~/FireScene-evidence/phase7)')
+    parser.add_argument('--prior-evidence', help='verified previous evidence directory for archive-stopped')
     args = parser.parse_args()
     if args.action == 'status':
         c = owned_container()
@@ -350,6 +407,9 @@ def main():
         return 0
     if args.action == 'start': return start(args.evidence_root)
     if args.action == 'stop': return stop(args.evidence_root)
+    if args.action == 'archive-stopped':
+        if not args.prior_evidence: raise RuntimeError('archive-stopped requires --prior-evidence')
+        return archive_stopped(args.evidence_root, args.prior_evidence)
     return recover(args.evidence_root)
 
 
