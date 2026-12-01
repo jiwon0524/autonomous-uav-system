@@ -39,6 +39,7 @@ PARSER.add_argument('--journal-endurance-only', action='store_true', help='check
 PARSER.add_argument('--journal-endurance-batches', type=int, default=3, help='number of 30-session endurance batches')
 PARSER.add_argument('--replay-only', action='store_true', help='verify recording and replay interlock')
 PARSER.add_argument('--release-ipc-only', action='store_true', help='verify production virtual IPC is unregistered')
+PARSER.add_argument('--simulation-release-ipc-only', action='store_true', help='verify simulation release receive-only IPC and exclusion of virtual control')
 PARSER.add_argument('--journal-stall-only', action='store_true', help='verify watchdog while isolated event FIFO is blocked')
 PARSER.add_argument('--journal-stall-stop-only', action='store_true', help='verify stop while isolated event FIFO is blocked')
 PARSER.add_argument('--journal-failure-only', action='store_true', help='verify isolated event open failure')
@@ -492,7 +493,7 @@ try:
    return {'main_connection_status':positive,'untrusted_calls':calls}
   check('untrusted Tauri window virtual IPC',other_window)
   sys.exit(any(x['status']=='FAIL' for x in results))
- if args.release_ipc_only: wait_for("return !!window.__TAURI_INTERNALS__?.invoke",20)
+ if args.release_ipc_only or args.simulation_release_ipc_only: wait_for("return !!window.__TAURI_INTERNALS__?.invoke",20)
  else: wait_for("return !!document.querySelector('nav[aria-label=\"주 메뉴\"]')",20)
  if args.startup_only:
   elapsed=time.monotonic()-start
@@ -521,6 +522,15 @@ try:
    available=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('simulation_available').then(done).catch(e=>done(String(e)))",'args':[]});assert available is False,available
    return json.dumps(outcome,ensure_ascii=False)
   check('release virtual IPC rejected and read-only status available',release_ipc)
+  sys.exit(any(x['status']=='FAIL' for x in results))
+ if args.simulation_release_ipc_only:
+  def simulation_release_ipc():
+   outcome=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];Promise.all(['virtual_start','virtual_input','virtual_fault','virtual_status','virtual_stop','virtual_lock','virtual_replay_start','virtual_replay_stop'].map(name=>window.__TAURI_INTERNALS__.invoke(name,{ticket:1,sequence:1,axes:{forward:1,right:0,up:0,yaw:0},fault:'battery_low'}).then(()=>({name,ok:true})).catch(e=>({name,ok:false,error:String(e)})))).then(done)",'args':[]})
+   assert len(outcome)==8 and all(not x['ok'] and 'not found' in x['error'] for x in outcome),outcome
+   result=command('POST','/execute/async',{'script':"const done=arguments[arguments.length-1];const i=window.__TAURI_INTERNALS__.invoke;Promise.all([i('simulation_available'),i('replay_guard_required'),i('connection_status')]).then(([available,guard,status])=>done({available,guard,phase:status.phase})).catch(e=>done({error:String(e)}))",'args':[]})
+   assert result=={'available':True,'guard':False,'phase':'DISCONNECTED'},result
+   return {'virtual_calls':outcome,'status':result,'connect_simulation':'registered by simulation feature; not invoked in this host GUI test'}
+  check('simulation release excludes development virtual IPC',simulation_release_ipc)
   sys.exit(any(x['status']=='FAIL' for x in results))
  if args.serial_only:
   wait_for("return !!document.querySelector('.first-run[role=dialog]')")
