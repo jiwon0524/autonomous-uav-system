@@ -33,6 +33,83 @@ def owned_container():
     return result[0]
 
 
+def supervisor_alive(container_id):
+    code = r"""import os
+for p in os.listdir('/proc'):
+ if not p.isdigit(): continue
+ try:
+  if open('/proc/'+p+'/cmdline','rb').read().startswith(b'python3\0/tmp/supervisor.py\0') and open('/proc/'+p+'/stat').read().split(') ')[1][0] != 'Z':
+   raise SystemExit(0)
+ except (FileNotFoundError, ProcessLookupError): pass
+raise SystemExit(1)
+"""
+    result = call('exec', container_id, 'python3', '-c', code, check=False)
+    if result.returncode not in (0, 1): raise RuntimeError('could not inspect supervisor state')
+    return result.returncode == 0
+
+
+def recover_interrupted(container, evidence_root):
+    """Collect available evidence from a manager run with no live supervisor."""
+    cid = container.get('Id', '')
+    if not cid or any(ch not in '0123456789abcdef' for ch in cid):
+        raise RuntimeError('invalid immutable container ID')
+    root = Path(evidence_root).expanduser().resolve(strict=True)
+    if not root.is_dir(): raise RuntimeError('evidence root is not a directory')
+    run_dir = Path(tempfile.mkdtemp(prefix='firescene-interrupted-', dir=root))
+    (run_dir/'container-inspect.json').write_text(json.dumps(container, indent=2)+'\n')
+    snapshot = call('exec', cid, 'ps', '-eo', 'pid,ppid,pgid,stat,args', check=False)
+    if snapshot.returncode: raise RuntimeError(f'process snapshot failed; container retained; evidence {run_dir}')
+    (run_dir/'processes-before.txt').write_text(snapshot.stdout)
+    # Only a PX4 binary inside this exact owned PID namespace may receive the
+    # existing local shutdown request. Never signal a host PID.
+    code = r"""import os,subprocess,time,json
+
+def px4():
+ out=[]
+ for p in os.listdir('/proc'):
+  if not p.isdigit(): continue
+  try:
+   if open('/proc/'+p+'/cmdline','rb').read().startswith(b'/opt/firescene-assets/bin/px4\0') and open('/proc/'+p+'/stat').read().split(') ')[1][0] != 'Z': out.append(p)
+  except (FileNotFoundError,ProcessLookupError): pass
+ return out
+before=px4(); result={'px4_before':before}
+if before:
+ try:
+  c=subprocess.run(['/opt/firescene-assets/bin/px4-shutdown'],capture_output=True,text=True,timeout=15)
+  result.update(client_exit=c.returncode, client_output=c.stdout+c.stderr)
+ except subprocess.TimeoutExpired: result['client_timeout']=True
+ for _ in range(100):
+  if not px4(): break
+  time.sleep(.2)
+result['px4_after']=px4()
+print(json.dumps(result))
+"""
+    outcome = call('exec', cid, 'python3', '-c', code, check=False)
+    if outcome.returncode: raise RuntimeError(f'PX4 shutdown check failed; container retained; evidence {run_dir}')
+    shutdown = json.loads(outcome.stdout)
+    (run_dir/'shutdown.json').write_text(json.dumps(shutdown,indent=2)+'\n')
+    if shutdown['px4_after']: raise RuntimeError(f'PX4 remains running; container retained; evidence {run_dir}')
+    missing, failures = [], []
+    for name, source in [('px4.log','/tmp/px4.log'),('firescene.log','/tmp/driver.log'),('gazebo.log','/tmp/gazebo.log'),('status.json','/tmp/status.json'),('ulog','/tmp/work/log')]:
+        exists = call('exec', cid, 'test', '-e', source, check=False)
+        if exists.returncode == 1:
+            missing.append(source); continue
+        if exists.returncode:
+            failures.append('cannot inspect '+source); continue
+        copied = call('cp', f'{cid}:{source}', str(run_dir/name), check=False)
+        if copied.returncode: failures.append(name+': '+copied.stderr.strip())
+    output = call('logs',cid,check=False)
+    if output.returncode: failures.append('container logs')
+    (run_dir/'container.log').write_text(output.stdout+output.stderr)
+    (run_dir/'collection.json').write_text(json.dumps({'complete':False,'reason':'supervisor absent or startup interrupted','missing':missing,'errors':failures,'container_id':cid},indent=2)+'\n')
+    if failures: raise RuntimeError(f'collection failed; container retained; evidence {run_dir}: {failures}')
+    stopped = call('stop','--time','10',cid,check=False)
+    if stopped.returncode: raise RuntimeError(f'container stop failed; retained; evidence {run_dir}: {stopped.stderr}')
+    if json.loads(call('inspect',cid).stdout)[0].get('State',{}).get('Running'): raise RuntimeError('container still running')
+    call('rm',cid)
+    (run_dir/'cleanup.json').write_text(json.dumps({'stopped':True,'removed':True,'evidence_complete':False},indent=2)+'\n')
+    raise RuntimeError(f'interrupted run recovered with incomplete evidence: {run_dir}')
+
 def recover(evidence_root):
     if call('info', '--format', '{{.Host.Security.Rootless}}').stdout.strip() != 'true':
         raise RuntimeError('rootless Podman is required')
@@ -40,9 +117,20 @@ def recover(evidence_root):
     if container is None:
         print('No owned stale container found.')
         return 0
-    if container.get('State', {}).get('Running') and call('exec', container['Id'], 'test', '-f', '/tmp/ready.json', check=False).returncode == 0:
-        print('Ready supervisor found; recovering through controlled stop and final log collection.')
-        return stop(evidence_root)
+    labels = container.get('Config', {}).get('Labels') or {}
+    if container.get('State', {}).get('Running') and labels.get('org.firescene.sitl.run'):
+        finished = call('exec', container['Id'], 'test', '-f', '/tmp/shutdown.json', check=False).returncode == 0
+        if finished:
+            print('Completed supervisor shutdown found; collecting remaining evidence.')
+            return stop(evidence_root)
+        alive = supervisor_alive(container['Id'])
+        ready = call('exec', container['Id'], 'test', '-f', '/tmp/ready.json', check=False).returncode == 0
+        if not alive:
+            return recover_interrupted(container, evidence_root)
+        if ready:
+            print('Ready supervisor found; recovering through controlled stop and final log collection.')
+            return stop(evidence_root)
+        raise RuntimeError('startup still in progress; container retained until ready or supervisor exits')
     image_id = container.get('Id', '')
     if not image_id or any(c not in '0123456789abcdef' for c in image_id):
         raise RuntimeError('invalid immutable container ID')
@@ -201,7 +289,14 @@ def main():
     args = parser.parse_args()
     if args.action == 'status':
         c = owned_container()
-        print('No owned container.' if c is None else json.dumps({'id': c['Id'], 'state': c.get('State', {})}, indent=2))
+        if c is None: print('No owned container.')
+        else:
+            running = c.get('State', {}).get('Running', False)
+            labels = c.get('Config', {}).get('Labels') or {}
+            alive = supervisor_alive(c['Id']) if running and labels.get('org.firescene.sitl.run') else None
+            finished = call('exec', c['Id'], 'test', '-f', '/tmp/shutdown.json', check=False).returncode == 0 if running and alive is False else False
+            print(json.dumps({'id': c['Id'], 'state': c.get('State', {}), 'supervisor_alive': alive, 'shutdown_complete': finished}, indent=2))
+            if alive is False and not finished: return 1
         return 0
     if args.action == 'start': return start(args.evidence_root)
     if args.action == 'stop': return stop(args.evidence_root)

@@ -63,7 +63,19 @@ class RecoveryTest(unittest.TestCase):
             self.assertFalse(any(args.args[0] == 'run' for args in call.call_args_list))
 
     def test_recover_delegates_running_ready_supervisor_to_stop(self):
-        container = {'Id': 'a' * 64, 'State': {'Running': True}}
+        container = {'Id': 'a' * 64, 'State': {'Running': True}, 'Config': {'Labels': {'org.firescene.sitl.run': 'abc'}}}
+        with patch.object(manager, 'call', side_effect=[result('true\n'), result(code=1), result()]), patch.object(manager, 'supervisor_alive', return_value=True), patch.object(manager, 'owned_container', return_value=container), patch.object(manager, 'stop', return_value=0) as stop:
+            self.assertEqual(manager.recover('/evidence'), 0)
+            stop.assert_called_once_with('/evidence')
+
+    def test_recover_routes_dead_supervisor_to_interrupted_collection(self):
+        container = {'Id': 'd' * 64, 'State': {'Running': True}, 'Config': {'Labels': {'org.firescene.sitl.run': 'abc'}}}
+        with patch.object(manager, 'call', side_effect=[result('true\n'), result(code=1), result()]), patch.object(manager, 'supervisor_alive', return_value=False), patch.object(manager, 'owned_container', return_value=container), patch.object(manager, 'recover_interrupted', return_value=0) as interrupted:
+            self.assertEqual(manager.recover('/evidence'), 0)
+            interrupted.assert_called_once_with(container, '/evidence')
+
+    def test_recover_collects_finished_supervisor_without_misclassifying_crash(self):
+        container = {'Id': 'e' * 64, 'State': {'Running': True}, 'Config': {'Labels': {'org.firescene.sitl.run': 'abc'}}}
         with patch.object(manager, 'call', side_effect=[result('true\n'), result()]), patch.object(manager, 'owned_container', return_value=container), patch.object(manager, 'stop', return_value=0) as stop:
             self.assertEqual(manager.recover('/evidence'), 0)
             stop.assert_called_once_with('/evidence')
