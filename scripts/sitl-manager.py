@@ -1,11 +1,14 @@
 #!/usr/bin/env python3
-"""Development SITL container recovery. Launch integration is not implemented."""
+"""Run an isolated, receive-only FireScene SITL development session."""
 import argparse
 import json
 from pathlib import Path
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
+import os
 
 NAME = 'firescene-sitl-eval'
 LABEL_KEY = 'org.firescene.sitl.owner'
@@ -77,15 +80,120 @@ def recover(evidence_root):
     return 0
 
 
+ROOT = Path(__file__).resolve().parents[1]
+IMAGE = 'localhost/firescene-sitl:gui-test'
+DRIVER = Path('/home/jiwon/FireScene-Development/sitl-setup-20261127/tools/bin/tauri-driver')
+
+
+def preflight(container):
+    host = container.get('HostConfig', {})
+    if host.get('Privileged') or host.get('NetworkMode') != 'none' or host.get('IpcMode') != 'private' or host.get('PidMode') not in ('private', ''):
+        raise RuntimeError('container namespace or privilege safety check failed')
+    if host.get('Binds') or host.get('Devices') or host.get('PortBindings') or not host.get('ReadonlyRootfs'):
+        raise RuntimeError('container mount, device, port or root safety check failed')
+    if container.get('Mounts'):
+        raise RuntimeError('unexpected container mounts')
+    code = r"""import os,socket
+assert os.getuid()==65534
+s=open('/proc/self/status').read()
+assert 'CapEff:\t0000000000000000' in s and 'NoNewPrivs:\t1' in s and 'Seccomp:\t2' in s
+assert not os.path.exists('/home/jiwon')
+assert not os.path.exists('/dev/ttyUSB0') and not os.path.exists('/dev/ttyACM0')
+assert os.access('/dev/shm',os.W_OK)
+assert open('/proc/net/route').read().count('\n')==1
+assert set(os.listdir('/sys/class/net'))=={'lo'}
+"""
+    call('exec', container['Id'], 'python3', '-c', code)
+    subprocess.run([sys.executable, str(ROOT / 'docs/phase7-podman-sitl/canary-check.py')], check=True)
+
+
+def start(evidence_root):
+    if call('info', '--format', '{{.Host.Security.Rootless}}').stdout.strip() != 'true':
+        raise RuntimeError('rootless Podman is required')
+    if owned_container() is not None:
+        raise RuntimeError('owned container already exists; stop or recover it first')
+    call('image', 'inspect', IMAGE)
+    paths = [ROOT / 'src-tauri/target/debug/firescene-gcs', ROOT / 'frontend/dist', DRIVER, ROOT / 'scripts/sitl-supervisor.py']
+    if not all(p.exists() for p in paths):
+        raise RuntimeError('simulation-feature debug binary, frontend/dist, or tauri-driver missing')
+    run_id = uuid.uuid4().hex
+    call('run', '-d', '--name', NAME, '--label', f'{LABEL_KEY}={LABEL_VALUE}', '--label', f'org.firescene.sitl.run={run_id}', '--network', 'none', '--ipc', 'private', '--pid', 'private', '--user', '65534:65534', '--cap-drop', 'all', '--security-opt', 'no-new-privileges', '--read-only', '--read-only-tmpfs=false', '--tmpfs', '/tmp:rw,nosuid,nodev,size=2g,mode=1777', '--tmpfs', '/run:rw,nosuid,nodev,size=32m,mode=1777', '--tmpfs', '/dev/shm:rw,nosuid,nodev,size=128m,mode=1777', '--no-hosts', '--pids-limit', '512', IMAGE, 'python3', '-c', 'import signal,time; signal.signal(signal.SIGCHLD, signal.SIG_IGN); signal.signal(signal.SIGTERM, lambda *_: exit(0)); time.sleep(86400)')
+    try:
+        c = owned_container()
+        preflight(c)
+        for source, dest in zip(paths, ['/tmp/firescene-gcs', '/tmp/frontend', '/tmp/tauri-driver', '/tmp/supervisor.py']):
+            call('cp', str(source), f"{c['Id']}:{dest}")
+        call('exec', '-d', c['Id'], 'python3', '/tmp/supervisor.py')
+        deadline = time.monotonic() + 180
+        while time.monotonic() < deadline:
+            failed = call('exec', c['Id'], 'cat', '/tmp/error.json', check=False)
+            if failed.returncode == 0: raise RuntimeError('startup failed: ' + failed.stdout)
+            ready = call('exec', c['Id'], 'cat', '/tmp/ready.json', check=False)
+            if ready.returncode == 0:
+                print(f'SITL ready: run {run_id}, container {c["Id"]}; FireScene received heartbeat and telemetry.')
+                return 0
+            time.sleep(1)
+        raise RuntimeError('startup timed out')
+    except Exception as exc:
+        print(f'Start failed: {exc}. Owned container retained for stop/recover.', file=sys.stderr)
+        raise
+
+
+def stop(evidence_root):
+    if call('info', '--format', '{{.Host.Security.Rootless}}').stdout.strip() != 'true':
+        raise RuntimeError('rootless Podman is required')
+    c = owned_container()
+    if c is None:
+        print('No owned container.')
+        return 0
+    cid = c['Id']
+    if not cid or any(ch not in '0123456789abcdef' for ch in cid): raise RuntimeError('invalid immutable container ID')
+    call('exec', cid, 'touch', '/tmp/stop-request')
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        result = call('exec', cid, 'cat', '/tmp/shutdown.json', check=False)
+        if result.returncode == 0: break
+        time.sleep(1)
+    else: raise RuntimeError('supervisor did not finish; container retained for recover')
+    shutdown = json.loads(result.stdout)
+    print('Shutdown:', json.dumps(shutdown))
+    if shutdown.get('px4_exit_before_group_cleanup') is None:
+        raise RuntimeError('PX4 did not exit gracefully; container retained for recover')
+    root = Path(evidence_root).expanduser().resolve(strict=True)
+    run_dir = Path(tempfile.mkdtemp(prefix='firescene-run-', dir=root))
+    (run_dir / 'container-inspect.json').write_text(json.dumps(c, indent=2)+'\n')
+    (run_dir / 'shutdown.json').write_text(json.dumps(shutdown, indent=2)+'\n')
+    failures=[]
+    for name, source in [('px4.log','/tmp/px4.log'),('gazebo.log','/tmp/gazebo.log'),('firescene.log','/tmp/firescene.log'),('status.json','/tmp/status.json'),('ulog','/tmp/work/log')]:
+        result = call('cp', f'{cid}:{source}', str(run_dir / name), check=False)
+        if result.returncode: failures.append(name+': '+result.stderr.strip())
+    output=call('logs', cid, check=False)
+    (run_dir/'container.log').write_text(output.stdout+output.stderr)
+    if output.returncode: failures.append('container logs')
+    (run_dir/'collection.json').write_text(json.dumps({'errors':failures},indent=2))
+    if failures: raise RuntimeError(f'collection incomplete; running container retained: {run_dir}: {failures}')
+    stopped=call('stop','--time','10',cid,check=False)
+    if stopped.returncode: raise RuntimeError('container stop failed; retained: '+stopped.stderr)
+    if json.loads(call('inspect',cid).stdout)[0].get('State',{}).get('Running'): raise RuntimeError('container still running')
+    call('rm',cid)
+    if owned_container() is not None: raise RuntimeError('container remains after removal')
+    (run_dir/'cleanup.json').write_text(json.dumps({'stopped':True,'removed':True},indent=2))
+    print(f'Container stopped and removed; evidence: {run_dir}')
+    if shutdown.get('error') or shutdown.get('px4_exit') != 0:
+        raise RuntimeError(f'managed process failed; evidence: {run_dir}')
+    return 0
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('action', choices=['status', 'recover'])
+    parser.add_argument('action', choices=['start', 'status', 'stop', 'recover'])
     parser.add_argument('--evidence-root', default='/tmp')
     args = parser.parse_args()
     if args.action == 'status':
         c = owned_container()
         print('No owned container.' if c is None else json.dumps({'id': c['Id'], 'state': c.get('State', {})}, indent=2))
         return 0
+    if args.action == 'start': return start(args.evidence_root)
+    if args.action == 'stop': return stop(args.evidence_root)
     return recover(args.evidence_root)
 
 

@@ -50,6 +50,19 @@ class RecoveryTest(unittest.TestCase):
             self.assertFalse(any(args[0] == 'rm' for args in invoked))
             self.assertTrue(list(Path(root).glob('firescene-recovery-*/collection.json')))
 
+    def test_preflight_rejects_host_network_before_exec(self):
+        container = {'HostConfig': {'NetworkMode': 'host'}}
+        with patch.object(manager, 'call') as call:
+            with self.assertRaisesRegex(RuntimeError, 'namespace'):
+                manager.preflight(container)
+            call.assert_not_called()
+
+    def test_start_refuses_existing_owned_container(self):
+        with patch.object(manager, 'call', return_value=result('true\n')) as call, patch.object(manager, 'owned_container', return_value={'Id': 'a' * 64}):
+            with self.assertRaisesRegex(RuntimeError, 'already exists'):
+                manager.start('/tmp')
+            self.assertFalse(any(args.args[0] == 'run' for args in call.call_args_list))
+
     def test_stop_failure_retains_container_and_evidence(self):
         identifier = 'a' * 64
         container = {'Id': identifier, 'Name': '/firescene-sitl-eval', 'Config': {'Labels': {manager.LABEL_KEY: manager.LABEL_VALUE}}}

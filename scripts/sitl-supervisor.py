@@ -1,0 +1,85 @@
+#!/usr/bin/env python3
+"""Runs only inside the manager's isolated container."""
+import json, os, signal, subprocess, time, urllib.request
+from pathlib import Path
+
+os.makedirs('/tmp/home', exist_ok=True)
+os.makedirs('/tmp/work', exist_ok=True)
+os.makedirs('/tmp/physics', exist_ok=True)
+os.symlink('/usr/lib/x86_64-linux-gnu/gz-physics-7/engine-plugins/libgz-physics7-dartsim-plugin.so.7', '/tmp/physics/libgz-physics-dartsim-plugin.so')
+env = os.environ.copy()
+env.update(HOME='/tmp/home', PATH='/opt/firescene-assets/bin:/usr/bin:/bin', HEADLESS='1', PX4_SIM_MODEL='gz_x500', PX4_GZ_MODELS='/opt/firescene-assets/models', PX4_GZ_WORLDS='/opt/firescene-assets/worlds', GZ_SIM_RESOURCE_PATH='/opt/firescene-assets/models:/opt/firescene-assets/worlds', GZ_SIM_SYSTEM_PLUGIN_PATH='/opt/firescene-assets/gz_plugins', GZ_SIM_SERVER_CONFIG_PATH='/opt/firescene-assets/server.config', GZ_SIM_PHYSICS_ENGINE_PATH='/tmp/physics', GZ_IP='127.0.0.1', DISPLAY=':99', LIBGL_ALWAYS_SOFTWARE='1')
+children = []
+def launch(args, log, **kwargs):
+    p = subprocess.Popen(args, stdout=open(log, 'w'), stderr=subprocess.STDOUT, env=env, start_new_session=True, **kwargs)
+    children.append(p)
+    return p
+def request(method, path, data=None):
+    req = urllib.request.Request('http://127.0.0.1:4444'+path, data=None if data is None else json.dumps(data).encode(), method=method, headers={'Content-Type':'application/json'})
+    with urllib.request.urlopen(req, timeout=15) as response:
+        return json.load(response)['value']
+def wait_for(test, timeout, label):
+    end = time.monotonic()+timeout
+    while time.monotonic()<end:
+        if test(): return
+        time.sleep(.5)
+    raise RuntimeError(label+' timed out')
+def stop_group(p):
+    try: os.killpg(p.pid, signal.SIGINT)
+    except ProcessLookupError: pass
+    try: p.wait(timeout=15)
+    except subprocess.TimeoutExpired:
+        os.killpg(p.pid, signal.SIGKILL); p.wait()
+def log_has(path, text):
+    return Path(path).exists() and text in Path(path).read_text(errors='replace')
+result = {'ready': False}
+px4 = None
+try:
+    server = launch(['python3','-m','http.server','1420','--bind','127.0.0.1','--directory','/tmp/frontend'], '/tmp/frontend.log')
+    display = launch(['Xvfb',':99','-screen','0','1920x1080x24'], '/tmp/xvfb.log')
+    driver = launch(['/tmp/tauri-driver','--native-driver','/usr/bin/WebKitWebDriver'], '/tmp/driver.log')
+    px4 = launch(['/opt/firescene-assets/bin/px4','-d','/opt/firescene-assets/etc'], '/tmp/px4.log', cwd='/tmp/work')
+    wait_for(lambda: log_has('/tmp/px4.log','Startup script returned successfully') or px4.poll() is not None, 100, 'PX4 startup')
+    if px4.poll() is not None: raise RuntimeError('PX4 exited during startup')
+    wait_for(lambda: log_has('/tmp/px4.log','x500_0') and log_has('/tmp/px4.log','gz_bridge'), 30, 'x500 and bridge')
+    time.sleep(3)
+    sid = request('POST','/session',{'capabilities':{'alwaysMatch':{'browserName':'wry','tauri:options':{'application':'/tmp/firescene-gcs'}}}})['sessionId']
+    def js(script, asynchronous=False):
+        return request('POST','/session/'+sid+'/execute/'+('async' if asynchronous else 'sync'),{'script':script,'args':[]})
+    time.sleep(10)
+    for label in ['건너뛰기','시스템 설정','시뮬레이션 수신 시작']:
+        js("const b=[...document.querySelectorAll('button')].find(e=>e.textContent.trim()===%s);if(b)b.click();return !!b" % json.dumps(label, ensure_ascii=False))
+        time.sleep(2)
+    js("const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('connect_simulation').then(()=>done('ok')).catch(e=>done(String(e)))", True)
+    def received():
+        state=js("const done=arguments[arguments.length-1];window.__TAURI_INTERNALS__.invoke('connection_status').then(done).catch(e=>done({error:String(e)}))",True)
+        Path('/tmp/status.json').write_text(json.dumps(state,ensure_ascii=False,indent=2))
+        names={x.get('name') for x in state.get('telemetry',{}).get('inspector',[]) if x.get('status')=='LIVE'}
+        return state.get('phase')=='CONNECTED' and 'HEARTBEAT' in names and bool(names & {'SYS_STATUS','ATTITUDE','GLOBAL_POSITION_INT'})
+    wait_for(received, 45, 'FireScene telemetry')
+    result['ready'] = True
+    Path('/tmp/ready.json').write_text(json.dumps(result))
+    while not Path('/tmp/stop-request').exists():
+        if any(p.poll() is not None for p in children): raise RuntimeError('managed process exited unexpectedly')
+        time.sleep(1)
+except Exception as exc:
+    result['error'] = str(exc)
+    Path('/tmp/error.json').write_text(json.dumps(result))
+finally:
+    # Close GUI before simulator, then allow PX4 to flush ULog before Gazebo.
+    for p in reversed(children):
+        if p is not px4: stop_group(p)
+    if px4 and px4.poll() is None:
+        try:
+            shutdown=subprocess.run(['/opt/firescene-assets/bin/px4-shutdown'],env=env,capture_output=True,text=True,timeout=15)
+            result['shutdown_client_exit']=shutdown.returncode
+            result['shutdown_client_output']=shutdown.stdout+shutdown.stderr
+            px4.wait(timeout=20)
+        except (subprocess.TimeoutExpired, OSError) as exc: result['shutdown_error']=str(exc)
+    if px4:
+        result['px4_exit_before_group_cleanup']=px4.poll()
+        stop_group(px4)
+        result['px4_exit']=px4.returncode
+    Path('/tmp/gazebo.log').write_text('Gazebo output is included in px4.log\n')
+    Path('/tmp/firescene.log').write_text(Path('/tmp/driver.log').read_text(errors='replace') if Path('/tmp/driver.log').exists() else '')
+    Path('/tmp/shutdown.json').write_text(json.dumps(result,indent=2))
