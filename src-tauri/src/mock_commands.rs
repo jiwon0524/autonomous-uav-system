@@ -303,6 +303,39 @@ mod tests {
         }
     }
     #[test]
+    fn revoked_session_and_mismatched_targets_cannot_request_again() {
+        let mut m = MockCommands::default();
+        let now = Instant::now();
+        let original = target();
+        let other = Target {
+            system: 2,
+            component: 1,
+        };
+        assert!(m.begin(SessionId(0), original).is_err());
+        m.begin(SessionId(1), original).unwrap();
+        assert!(m
+            .request(SessionId(2), original, &req(1), now, Duration::from_secs(1))
+            .is_err());
+        assert!(m
+            .request(SessionId(1), other, &req(1), now, Duration::from_secs(1))
+            .is_err());
+        m.revoke();
+        assert!(m
+            .request(SessionId(1), original, &req(1), now, Duration::from_secs(1))
+            .is_err());
+        assert!(m.begin(SessionId(1), original).is_err());
+        m.begin(SessionId(2), other).unwrap();
+        assert!(m
+            .request(SessionId(1), original, &req(1), now, Duration::from_secs(1))
+            .is_err());
+        assert!(m
+            .request(SessionId(2), original, &req(1), now, Duration::from_secs(1))
+            .is_err());
+        assert!(m
+            .request(SessionId(2), other, &req(1), now, Duration::from_secs(1))
+            .is_ok());
+    }
+    #[test]
     fn mock_ack_requires_target_and_fresh_observed_state_to_complete() {
         let t = Instant::now();
         let mut m = MockCommands::default();
